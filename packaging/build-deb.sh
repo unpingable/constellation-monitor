@@ -7,6 +7,8 @@
 set -euo pipefail; export LC_ALL=C TZ=UTC; umask 022
 [[ $# -eq 4 ]] || { echo "usage: $0 VERSION ARCH BIN_DIR OUT_DIR" >&2; exit 2; }
 version=$1 arch=$2 bin_dir=$(cd "$3" && pwd -P) out_dir=$4
+case "$version" in *[!0-9A-Za-z.+:~-]*|'') exit 2;; esac
+case "$arch" in amd64|arm64) ;; *) exit 2;; esac
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 for b in constellation-host-posture constellation-status pulse-nq-load-support; do [[ -x "$bin_dir/$b" ]] || { echo "missing binary $b" >&2; exit 2; }; done
 "$bin_dir/constellation-host-posture" --build-info >/dev/null
@@ -16,6 +18,7 @@ install -d -m 0755 "$d/DEBIAN" "$d/usr/bin" "$d/lib/systemd/system" "$d/usr/shar
 install -m 0755 "$bin_dir/constellation-host-posture" "$bin_dir/constellation-status" "$bin_dir/pulse-nq-load-support" "$d/usr/bin/"
 # The load-support binary selects its role from its invoked name.
 for n in pulse-load-pressure-producer pulse-load-pressure-receiver pulse-support-resolver; do ln -s pulse-nq-load-support "$d/usr/bin/$n"; done
+python3 "$root/packaging/record-build-identity.py" "$d/usr/bin" "$version" "$arch" "$d/usr/share/doc/constellation-host-posture/build-identity.json"
 install -m 0644 "$root/docs/nq-host-load-pressure-support-v1.md" "$d/usr/share/doc/constellation-host-posture/"
 install -m 0644 "$root/packaging/systemd/constellation-host-posture.service" "$d/lib/systemd/system/"
 install -m 0644 "$root/crates/constellation-host-posture/examples/host-posture.toml" "$d/usr/share/doc/constellation-host-posture/host-posture.toml.example"
@@ -32,5 +35,6 @@ install -m 0644 "$root/LICENSE" "$d/usr/share/doc/constellation-host-posture/cop
 install -m 0644 "$root/NOTICE" "$d/usr/share/doc/constellation-host-posture/NOTICE"
 find "$d" -exec touch -h -d "@${SOURCE_DATE_EPOCH:-0}" {} +
 dpkg-deb --root-owner-group --build "$d" "$out_dir/constellation-host-posture_${version}_${arch}.deb" >/dev/null
+install -m 0644 "$d/usr/share/doc/constellation-host-posture/build-identity.json" "$out_dir/constellation-host-posture_${version}_${arch}.build-identity.json"
 ( cd "$out_dir" && sha256sum "constellation-host-posture_${version}_${arch}.deb" > "constellation-host-posture_${version}_${arch}.deb.sha256" )
 echo "built $out_dir/constellation-host-posture_${version}_${arch}.deb"
