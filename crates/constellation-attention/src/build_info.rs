@@ -17,10 +17,13 @@ pub const REPORT_EXIT_FIELDS: &str = "report_exit_fields";
 pub const METRIC_VALUE_CODES_V1: &str = "metric_value_codes_v1";
 /// Per-service notices for verified, statically declared endpoint probes.
 pub const SERVICE_ENDPOINT_CONDITIONS_V1: &str = "service_endpoint_conditions_v1";
+/// Opt-in historical closed-cycle support checks.
+pub const NIGHTSHIFT_CYCLE_SUPPORT: &str = "nightshift_cycle_support";
 pub const CAPABILITIES: &[&str] = &[
     REPORT_EXIT_FIELDS,
     METRIC_VALUE_CODES_V1,
     SERVICE_ENDPOINT_CONDITIONS_V1,
+    NIGHTSHIFT_CYCLE_SUPPORT,
 ];
 
 #[derive(Debug, Serialize)]
@@ -87,7 +90,8 @@ mod tests {
             serde_json::json!([
                 "report_exit_fields",
                 "metric_value_codes_v1",
-                "service_endpoint_conditions_v1"
+                "service_endpoint_conditions_v1",
+                "nightshift_cycle_support"
             ])
         );
         let commit = value["source_commit"].as_str().unwrap();

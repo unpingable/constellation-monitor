@@ -1119,3 +1119,33 @@ value before limiting the displayed instance details. Attention treats an
 absent or inconsistent summary as unknown. Install the matching collector
 and use the evaluator's `metric_value_codes_v1` build capability when
 selecting these rules.
+
+### Opted-in Nightshift cycle support
+
+`[inputs.nightshift]` accepts `require_cycle_support = true` when the selected
+Attention build advertises `nightshift_cycle_support`. The default is false,
+which preserves the recurrence-only contract and predecessor configuration.
+The enrolled filesystem composition opts in through its owning site renderer.
+
+Opt-in reads exactly the newest selected closed cycle, checks the retained
+row/snapshot identities, intrinsic qualified-support shape, and the
+cycle/observation/support/posture/attention joins. Unsupported, Unknown,
+Expired, Contradictory or Blind support, or native `support_not_current` /
+`support_not_decidable`, makes the existing input `not_current` with the
+`indeterminate` fault class. It retains that cycle's identity and never looks
+back for an older Current record. A fresh closed cycle still clears the separate
+recurrence condition. A `condition_present` attention finding is not input
+unavailability. A missing store or closed cycle in opted-in mode is unavailable.
+Missing or inconsistent selected records are `unavailable` / `unreadable`; a selected closed timestamp after the evaluator's observation
+clock is refused. The existing input-unavailable condition keeps its lineage and persistence and recovery rules.
+
+This is a historical support-loss observation. Stored Current is historical;
+this reader does not query a present authority, renew receiver custody, translate
+receiver ticks to wall time, or create a `fresh_until`. It checks the native
+currentness equation over retained support and completeness/coverage/recurrence
+axes, without reevaluating NQ diagnostics, posture policy or action authority.
+The selected JSON read is capped at 16 MiB. The existing latest-cycle query can
+scan and sort; this change makes no bounded-query-cost claim and adds no index.
+
+The synthetic cycle fixtures and their provenance are in
+[`artifacts/nightshift-cycle-support-v1/`](../artifacts/nightshift-cycle-support-v1/).

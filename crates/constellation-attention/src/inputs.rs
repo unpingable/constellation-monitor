@@ -1140,17 +1140,29 @@ fn nightshift(context: &Context<'_>, input: &NightshiftInput, read: &mut InputsR
     let newest = match newest_closed_cycle(&input.store_path) {
         Ok(newest) => newest,
         Err(error) => {
-            report.error = Some(error);
+            if input.require_cycle_support {
+                report.fault("unreadable", InputStatus::Unavailable, &error);
+            } else {
+                report.error = Some(error);
+            }
             read.reports.push(report);
             return;
         }
     };
     let Some((cycle_id, closed_at)) = newest else {
-        report.fault(
-            "empty",
-            InputStatus::NotCurrent,
-            "no closed observation cycle",
-        );
+        if input.require_cycle_support {
+            report.fault(
+                "unreadable",
+                InputStatus::Unavailable,
+                "no closed cycle with required support is available",
+            );
+        } else {
+            report.fault(
+                "empty",
+                InputStatus::NotCurrent,
+                "no closed observation cycle",
+            );
+        }
         read.reports.push(report);
         push(
             context,
@@ -1168,6 +1180,26 @@ fn nightshift(context: &Context<'_>, input: &NightshiftInput, read: &mut InputsR
     let identity = json!({"cycle_id": cycle_id, "closed_at": format_seconds(closed_at)});
     report.status = InputStatus::Ok;
     report.identity = identity.clone();
+    if input.require_cycle_support {
+        match crate::nightshift_support::read_selected(
+            &input.store_path,
+            &cycle_id,
+            closed_at,
+            context.now,
+        ) {
+            Ok(selected) => {
+                report.identity = selected.identity;
+                if selected.loss {
+                    report.fault(
+                        "indeterminate",
+                        InputStatus::NotCurrent,
+                        "selected closed cycle records unavailable support; retained Current is historical only",
+                    );
+                }
+            }
+            Err(error) => report.fault("unreadable", InputStatus::Unavailable, &error),
+        }
+    }
     read.reports.push(report);
     if let Some(rule) = context.enabled("nightshift-recurrence-missing") {
         let age = context.now - closed_at;
