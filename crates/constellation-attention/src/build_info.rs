@@ -19,11 +19,14 @@ pub const METRIC_VALUE_CODES_V1: &str = "metric_value_codes_v1";
 pub const SERVICE_ENDPOINT_CONDITIONS_V1: &str = "service_endpoint_conditions_v1";
 /// Opt-in historical closed-cycle support checks.
 pub const NIGHTSHIFT_CYCLE_SUPPORT: &str = "nightshift_cycle_support";
+/// Opt-in comparison with the boot clock of local Pulse filesystem support.
+pub const NIGHTSHIFT_LOCAL_FILESYSTEM_BOOT: &str = "nightshift_local_filesystem_boot";
 pub const CAPABILITIES: &[&str] = &[
     REPORT_EXIT_FIELDS,
     METRIC_VALUE_CODES_V1,
     SERVICE_ENDPOINT_CONDITIONS_V1,
     NIGHTSHIFT_CYCLE_SUPPORT,
+    NIGHTSHIFT_LOCAL_FILESYSTEM_BOOT,
 ];
 
 #[derive(Debug, Serialize)]
@@ -91,7 +94,8 @@ mod tests {
                 "report_exit_fields",
                 "metric_value_codes_v1",
                 "service_endpoint_conditions_v1",
-                "nightshift_cycle_support"
+                "nightshift_cycle_support",
+                "nightshift_local_filesystem_boot"
             ])
         );
         let commit = value["source_commit"].as_str().unwrap();

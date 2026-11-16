@@ -1147,5 +1147,25 @@ axes, without reevaluating NQ diagnostics, posture policy or action authority.
 The selected JSON read is capped at 16 MiB. The existing latest-cycle query can
 scan and sort; this change makes no bounded-query-cost claim and adds no index.
 
+An enrolled local Pulse filesystem installation can additionally set
+`require_local_filesystem_boot = true`. This option requires
+`require_cycle_support = true` and the evaluator capability
+`nightshift_local_filesystem_boot`. The option defaults to false. Set it only
+when the producer and evaluator share a Linux boot and use Pulse's boot clock.
+
+The evaluator reads up to 4096 bytes of `/proc/sys/kernel/random/boot_id`
+and compares its Pulse clock identifier with the support record's
+`evaluated_at.clock_id`. A different boot yields `not_current` with an
+`indeterminate` fault, while missing or unreadable boot evidence yields
+`unavailable` with an `unreadable` fault. In both cases the selected cycle
+identity remains available for diagnosis. A recently closed cycle from the
+previous boot can still satisfy recurrence. A matching boot preserves the
+historical support finding and its recorded expiry.
+
+The input identity records `support_clock_id` and, when the boot ID is
+readable, `local_filesystem_boot_matches`. The
+[boot-clock conformance vectors](../artifacts/linux-boot-clock-v1/conformance.json)
+describe the shared encoding.
+
 The synthetic cycle fixtures and their provenance are in
 [`artifacts/nightshift-cycle-support-v1/`](../artifacts/nightshift-cycle-support-v1/).
