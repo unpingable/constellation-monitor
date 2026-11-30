@@ -10,6 +10,13 @@ whose inputs exist today.
 refuses every intent from this build before custody: nothing would be
 delivered. Do not install the evaluator against an NQ older than 0.2.2.
 
+**`remediation-journal-critical` needs NQ to carry its anchor.** NQ refuses
+a v2 (PagerDuty) submission whose rule is not in its closed anchor set (the
+17 Cartography anchors through at least NQ 0.2.6), before custody. Until NQ
+adds `remediation-journal-critical` to that set, this rule's notice copy
+reaches the notice route but its page is refused at every attempt
+(`command_error`, retried each pass, exit 3).
+
 ## Boundary
 
 The evaluator consumes qualified, current product state and produces
@@ -25,7 +32,7 @@ notification intents. Nothing else.
 - It is **not execution authority.** A notification grants no permission and
   triggers no action. Nothing here restarts, silences or reconciles anything.
 - It is **not a policy language or rules engine.** The registry below is
-  compiled in and versioned (`constellation.attention_registry.v4`).
+  compiled in and versioned (`constellation.attention_registry.v8`).
   Configuration may enable or disable a rule, change its one threshold, and
   move a page rule down to `notice` (never another rule up to `page`). There are no
   user-defined rules, expressions or plugins.
@@ -47,25 +54,43 @@ anchors marked (M) are below in this document.
 | Rule | Class (default) | Response class | Bound | Component | Target class | Input | Runbook | Operator response |
 |---|---|---|---|---|---|---|---|---|
 | `host-posture-unknown` | page | page | persists 600 s | `host_posture` | publication-root label | host-posture `CURRENT` of projection `operator-filesystem-capacity`: `aggregate_state` unknown, or `fresh_until` passed | (C) `host-posture-unknown` | Follow the runner's refusal code; re-enroll on digest mismatch. |
-| `host-disk` (v3) | notice | attention | persists 900 s | `host_posture` | publication-root label, or the NQ filesystem watcher's instance id (e.g. `fs-zonestorage`) | host-posture `CURRENT`: current and `aggregate_state` degraded or worse; or NQ: newest `nq.host_filesystem_capacity` version 1 evaluation of a non-stale watcher reports `filesystem_capacity_pressure` present | (C) `host-disk` | Ordinary host operations; check NQ store, host-posture state root, Nightshift stores, Classic backups. |
+| `host-disk` (v4) | notice | attention | persists 900 s | `host_posture` | publication-root label, or the NQ filesystem watcher's instance id (e.g. `fs-zonestorage`) | host-posture `CURRENT`: current and `aggregate_state` degraded or worse; or NQ: newest `nq.host_filesystem_capacity` version 1 evaluation of a non-stale watcher reports `filesystem_capacity_pressure` present | (C) `host-disk` | Ordinary host operations; check NQ store, host-posture state root, Nightshift stores, Classic backups. |
 | `nq-no-fresh-acquisition` | page | page | age 600 s, then persists 300 s | `nq` | publication-root label | host-posture `CURRENT`: `generated_at_unix_ms` | (C) `nq-no-fresh-acquisition` | Read the runner journal for `acquisition_refused`; start a stopped runner and watch two occurrences. |
-| `service-down` | page | page | persists 180 s | `service` | unit name, e.g. `nqd.service` | NQ status input: newest `nq.systemd_unit` version 2 evaluation of a non-stale watcher reports `systemd_unit_not_active` present | (C) `service-down` | `systemctl status <unit>`; restart if failed; read preflight errors. |
-| `memory-pressure` | notice | attention | persists 600 s | `host_posture` | none | NQ status input: newest `nq.host_memory` version 1 evaluation of a non-stale watcher reports `memory_pressure_stall` present | (M) [`memory-pressure`](#memory-pressure) | Check PSI and the largest resident processes. |
+| `service-down` (v2) | page | page | persists 180 s | `service` | unit name, e.g. `nqd.service` | NQ status input: newest `nq.systemd_unit` version 2 evaluation of a non-stale watcher reports `systemd_unit_not_active` present | (C) `service-down` | `systemctl status <unit>`; restart if failed; read preflight errors. |
+| `memory-pressure` (v2) | notice | attention | persists 600 s | `host_posture` | none | NQ status input: newest `nq.host_memory` version 1 evaluation of a non-stale watcher reports `memory_pressure_stall` present | (M) [`memory-pressure`](#memory-pressure) | Check PSI and the largest resident processes. |
+| `io-pressure` (v2) | notice | attention | persists 600 s | `host_posture` | none | NQ status input: newest `nq.host_io` version 1 evaluation of a non-stale watcher reports `io_pressure_stall` present | (M) [`io-pressure`](#io-pressure) | Check PSI, SQLite write-ahead logs and processes in D state. |
 | `nightshift-recurrence-missing` | page | page | age 1800 s, then persists 300 s | `nightshift` | Nightshift input label | Nightshift store: newest `canonical_observation_cycles.updated_at` with `status = 'closed'` | (C) `nightshift-recurrence-missing` | Check `nightshift-*` timers; slow ticks see `nightshift-cycle-slow`. |
 | `sqlite-health` | notice | attention | persists 600 s | `nq` | saved-check reference | one `nq saved-check evaluate` document per reference: current `outcome` failed | (M) [`sqlite-health`](#sqlite-health) | Inspect the retained result and the named SQLite file. |
-| `evaluator-input-unavailable` | notice | attention | persists 300 s | the input's (`host_posture`, `nq`, `nightshift`) | `{input label}.{fault class}` | the evaluator's own read of each configured input | (M) [`evaluator-input-unavailable`](#evaluator-input-unavailable) | Read `report.json`; fix the path, permission or producing timer. |
+| `metric-alert-firing` | notice | attention | persists 60 s | `host_posture` | alert name as a token, e.g. `host-swap-exhausted` | metric alerts input: a vmalert alerting rule labelled `attention: "true"` whose state is `firing` | (M) [`metric-alert-firing`](#metric-alert-firing) | Open the alert in vmalert; the notice carries the alert's own summary per instance. An observation, not qualified evidence: inspect the host before acting. |
+| `remediation-journal-critical` | page | page | persists 600 s | `service` | `remediation-consumer` | estate input: the `remediation-consumer` row's concern `remediation.journal.generations-critical` is `ABSENT` (15 or more sealed journal segments; the consumer refuses at 16); missing row, any other state or a stale document is unknown | (M) [`remediation-journal-critical`](#remediation-journal-critical) | Take sealed segments into custody, oldest first. |
+| `evaluator-input-unavailable` (v3) | notice | attention | persists 300 s | the input's (`host_posture`, `nq`, `nightshift`) | `{input label}.{fault class}` | the evaluator's own read of each configured input, and its admission of each metric-alert definition | (M) [`evaluator-input-unavailable`](#evaluator-input-unavailable) | Read `report.json`; fix the path, permission or producing timer. |
 | `docket-unsettled` | page | page | age 3600 s, then 300 s | `docket` | — | disabled: input not deployed | (C) `docket-unsettled` | — |
 | `ag-executor-unavailable` | page | page | persists 300 s | `ag` | — | disabled: input not deployed | (C) `ag-executor-unavailable` | — |
 
 The response class is the registry's page eligibility, explicit per rule
 and closed (`informational`, `attention`, `page`; no rule is informational
-today). Only the six `page` rules can reach a PagerDuty route; configuration
+today). Only the seven `page` rules can reach a PagerDuty route; configuration
 may move a page rule down to `notice` but never moves another rule up, so
 `[rules.host-disk] class = "page"` is refused. NQ 0.2.1's v2 contract
 accepts 17 Cartography anchors (`host-disk` among them); `memory-pressure`,
-`sqlite-health` and `evaluator-input-unavailable` are not anchors at all.
-`host-disk` is version 3: version 2 added NQ filesystem watchers, version 3
-made it attention-only.
+`io-pressure`, `sqlite-health` and `evaluator-input-unavailable` are not
+anchors at all. `remediation-journal-critical` is the evaluator's 18th
+page-capable anchor and needs an NQ that carries it (see the top of this
+document).
+`host-disk` version 2 added NQ filesystem watchers; version 3 made it
+attention-only. Registry v8 adds status-export collection-outcome precedence:
+`host-disk` is version 4, `service-down`, `memory-pressure` and `io-pressure`
+are version 2, and `evaluator-input-unavailable` is version 3. The latter
+already gained the `rejected` class in version 2 (registry v6).
+This changes the effective policy digest and intent details, but preserves
+condition IDs, incident references, active state and confirmation intervals.
+Retain `state.json` across the binary update; do not reset active incidents.
+
+The collection-outcome check does not refresh or reinterpret an evaluation's
+support interval. The existing default 180 s watcher liveness budget is not
+proof of a profile's current support (IO and memory have a 120 s reliance
+bound). Current-validity handling beyond failed-attempt precedence remains
+unestablished; a fresh export timestamp alone establishes no new evaluation.
 
 ### Classification
 
@@ -77,10 +102,12 @@ same `response_class`, `operator_action` and `escalation_reason`).
 | `host-posture-unknown` | condition row in `report.json` from first observation | notice copy of the page (`response_class: page`); a configuration-removal resolve (`attention`) | trigger and resolve on `page_route` (v2) once it persists 600 s | Unknown or stale for more than 600 s: the projection has stopped saying anything about disk pressure, so a full disk would go unseen. | Read the runner's refusal code in its journal and fix the cause it names (re-enroll on digest mismatch); the projection cannot recover by itself. |
 | `host-disk` | condition row in `report.json` from first observation | trigger and resolve on `notice_route` (v1, `attention`) once it persists 900 s | never (not page-eligible) | persists 900 s; persistence never escalates it to a page | Ordinary host operations: check the NQ store, host-posture state root, Nightshift stores and Classic backups first. |
 | `nq-no-fresh-acquisition` | condition row in `report.json` from first observation | notice copy of the page (`response_class: page`); a configuration-removal resolve (`attention`) | trigger and resolve on `page_route` (v2) once it is older than 600 s, then persists 300 s | No status object generated for more than 600 s, then 300 s more: the host-posture runner has stopped and nothing is being observed. | Read the runner journal for acquisition_refused; if the runner is down start it and watch two occurrences. |
-| `service-down` | condition row in `report.json` from first observation | notice copy of the page (`response_class: page`); a configuration-removal resolve (`attention`) | trigger and resolve on `page_route` (v2) once it persists 180 s | The unit is not active for more than 180 s: past a restart or reload window, the service is down until someone acts. | systemctl status <unit>; restart it if failed; if it refuses to start read its preflight and identity errors. |
-| `memory-pressure` | condition row in `report.json` from first observation | trigger and resolve on `notice_route` (v1, `attention`) once it persists 600 s | never (not page-eligible) | persists 600 s; persistence never escalates it to a page | Check PSI (/proc/pressure/memory) and the largest resident processes; this is stall pressure, not memory used. |
+| `service-down` (v2) | condition row in `report.json` from first observation | notice copy of the page (`response_class: page`); a configuration-removal resolve (`attention`) | trigger and resolve on `page_route` (v2) once it persists 180 s | The unit is not active for more than 180 s: past a restart or reload window, the service is down until someone acts. | systemctl status <unit>; restart it if failed; if it refuses to start read its preflight and identity errors. |
+| `memory-pressure` (v2) | condition row in `report.json` from first observation | trigger and resolve on `notice_route` (v1, `attention`) once it persists 600 s | never (not page-eligible) | persists 600 s; persistence never escalates it to a page | Check PSI (/proc/pressure/memory) and the largest resident processes; this is stall pressure, not memory used. |
+| `io-pressure` (v2) | condition row in `report.json` from first observation | trigger and resolve on `notice_route` (v1, `attention`) once it persists 600 s | never (not page-eligible) | persists 600 s; persistence never escalates it to a page | Check PSI (/proc/pressure/io), the SQLite write-ahead logs under /var/lib and the processes in D state; this is full-stall share, not throughput. |
 | `nightshift-recurrence-missing` | condition row in `report.json` from first observation | notice copy of the page (`response_class: page`); a configuration-removal resolve (`attention`) | trigger and resolve on `page_route` (v2) once it is older than 1800 s, then persists 300 s | No closed observation cycle for more than 1800 s, then 300 s more: the recurring observation has stopped and evidence is going stale. | systemctl list-timers 'nightshift-*'; start an inactive timer; slow ticks see nightshift-cycle-slow. |
 | `sqlite-health` | condition row in `report.json` from first observation | trigger and resolve on `notice_route` (v1, `attention`) once it persists 600 s | never (not page-eligible) | persists 600 s; persistence never escalates it to a page | Inspect the saved check's retained result (nq saved-check result) and the named SQLite file; do not edit the store. |
+| `remediation-journal-critical` | condition row in `report.json` from first observation | notice copy of the page (`response_class: page`); a configuration-removal resolve (`attention`) | trigger and resolve on `page_route` (v2) once it persists 600 s | 15 or more sealed journal segments for more than 600 s: the consumer refuses at 16, and then bounded remediation stops until someone acts. | Take sealed journal segments of the remediation consumer into custody, oldest first, as its segment custody procedure says; one more seal and it refuses every pass. |
 | `evaluator-input-unavailable` | condition row in `report.json` from first observation | trigger and resolve on `notice_route` (v1, `attention`) once it persists 300 s | never (not page-eligible) | persists 300 s; persistence never escalates it to a page | Read report.json for the input's error; fix permissions, paths or the producing timer. Rules fed by the input hold their state meanwhile. |
 | `docket-unsettled` (disabled: input not deployed) | condition row in `report.json` from first observation | notice copy of the page (`response_class: page`); a configuration-removal resolve (`attention`) | trigger and resolve on `page_route` (v2) once it is older than 3600 s, then persists 300 s | The oldest accepted governed-loop attempt is older than 3600 s, then 300 s more: work is stuck unsettled. | Determine whether the executor is available or the observer never reported, then follow the Docket reconciliation procedure. |
 | `ag-executor-unavailable` (disabled: input not deployed) | condition row in `report.json` from first observation | notice copy of the page (`response_class: page`); a configuration-removal resolve (`attention`) | trigger and resolve on `page_route` (v2) once it persists 300 s | AG effectd not ready for more than 300 s: governed actions cannot execute. | Check the ag-effectd unit; restart it only on a crash; an intentional stop is acknowledged for its declared window. |
@@ -111,16 +138,34 @@ and current are still evaluated.
   is the `host-disk` target class; its threshold is NQ's compiled detector
   (available space at or below 10 % of non-reserved capacity, i.e. about
   90 % used), not the evaluator's.
+- Metric alerts input: the `constellation.metric_alerts/v1` document that
+  `metric-alerts-collect.py` writes from vmalert's `/api/v1/rules`. Only
+  rules labelled `attention: "true"` are evaluated; the document's
+  `generated_at` must be within `max_age_seconds` and each rule's
+  `last_evaluation` within `max_evaluation_age_seconds` of it, the rule's
+  health must be `ok`, and the effective policy identity must be the declared
+  one. Each opted-in definition is admitted on its own: one whose condition
+  target cannot be derived is rejected alone (`rejected`) and the input stays
+  `ok` for the rest. See [Metric alerts](#metric-alerts-vmalert-as-an-input).
 
 ### NQ status sources
 
 `[inputs.nq_status] source` chooses how the evaluations are read. Both give
-the same lineages, checks and fault classes.
+the same lineages and fault classes; their available liveness and collection
+outcome evidence differ as described below.
 
 - `status_export` (default): `command` is the full argv of `nq --json status
   export` (or `path` names a file a timer writes). Liveness is each watcher
-  instance's last collection (`observed_at`). `status export` walks the
-  whole evaluation history (nq#20): on the Linode ops store it takes 26 s
+  instance's last collection attempt (`observed_at`). A fresh attempt is not
+  proof of an admitted report: the instance must carry one of NQ's admitted
+  state/code pairs: `healthy`/`report_complete`, `degraded`/`report_partial`,
+  or `failed`/`report_failed`. Missing or other outcomes make that watcher's
+  condition `Unknown` and the input `not_current` (`indeterminate`), even
+  when an older evaluation says absent. Repeated failed attempts cannot
+  confirm recovery or resolve an active condition. Admitted partial/failed
+  reports retain NQ's detector judgment; coarse health is not the detector.
+  `status export` walks the
+  whole evaluation history (nq#20): on the reference host ops store it takes 26 s
   alone and 60–90 s under contention, so use it only for small stores.
 - `evaluation_history`: `command` is the nq argv up to and including
   `--json` (for example `["/usr/bin/nq", "--config",
@@ -137,6 +182,8 @@ the same lineages, checks and fault classes.
   recorded two to four evaluations per watcher a minute: with 4 watchers,
   300 records cover roughly 20 to 35 minutes); a watcher with no evaluation in the window has no
   lineage, and if its condition is open the input reports `unreported`.
+  This API has no instance collection outcome; it retains evaluation-based
+  liveness and does not apply the status-export outcome check.
   Use this mode for operated stores.
 
   **Watcher roster.** The window alone cannot show a watcher that stopped
@@ -146,9 +193,15 @@ the same lineages, checks and fault classes.
   the input). A remembered watcher missing from the window is `stale`
   measured from that remembered time, and stays stale until the operator
   lists it in `[inputs.nq_status] retired_instances = ["unit-old"]`, which
-  also drops it from the roster. Retire a watcher only after removing it
-  from NQ; a retired id that evaluates again is read normally but never
-  stale. Roster ids are at most 128 printable bytes (longer ids are reported
+  also drops it from the roster. In both history and status-export modes,
+  evaluations whose bounded `context.instance_id` exactly matches an entry
+  are excluded before profile and lineage selection, including retained old
+  evaluations. Retire a watcher only after removing it from NQ. To supervise
+  it again, remove its retirement entry. Missing or malformed identities and
+  undeclared watchers keep their ordinary validation and freshness checks.
+  Input retirement does not establish recovery of an old open condition:
+  explicitly retire its target with `retired_targets` as described below.
+  Roster ids are at most 128 printable bytes (longer ids are reported
   `unrecognised` and not remembered), times are capped at the page's
   `generated_at`, an evaluation stamped more than 60 s after the page (a
   past forward clock step) counts as no liveness, and `reset-clock` clamps
@@ -404,14 +457,15 @@ The remediation targets are part of the policy digest.
 Before submitting anything a pass writes the intent files and saves state
 with each new intent recorded as `unknown` without a notification id. Then:
 
-- A crash between that save and NQ's answer is recovered on the next pass by
-  submitting the **same file** again. NQ returns the existing record if it
-  retained that exact event, so the same event is never submitted twice under
-  two identities and a condition is never double-triggered.
+- A crash between that save and NQ's answer is recovered by submitting the
+  **same file** again. NQ returns the existing record if it retained that
+  exact event, so a condition is never double-triggered.
 - An NQ command error before custody (`command_error`: nq missing, store
   busy or read-only, intent refused) and an unanswered submission (`unknown`
-  without a notification id) are retried with the same bytes on the **next
-  pass**. NQ retained nothing, or answers an exact repeat idempotently.
+  without a notification id) are retried with the same bytes. Ordinary
+  notice triggers wait until 300 s after the last recorded attempt. Page
+  rules and resolves retry on the next pass. The trigger-before-resolve
+  obligation takes precedence over the wait.
 - A submission NQ retained and answered with `failed`, `unknown`, `pending`
   or a refusal is recorded; `first_seen` and `active` never depend on it.
   If the record is still the newest for its condition and route, the pass
@@ -440,10 +494,13 @@ with each new intent recorded as `unknown` without a notification id. Then:
   refusal `network_dispatch_not_explicitly_enabled` and sends nothing; those
   are not retried and are not counted as failures.
 
-A pass exits 3 when any input was not readable or current, any retained
-delivery is not accepted (other than deliberate refusals), or a trigger was
-dropped, so the systemd unit shows failed and the condition stays visible in
-`systemctl --failed` without a recursive notification.
+A pass exits 3 when any input was not readable or current or carries a
+rejected definition, any retained delivery is not accepted (other than
+deliberate refusals), or a trigger was dropped. The packaged unit runs
+`evaluate --service-exit`. A successfully published input-only fault is
+process success in this mode and remains `input_error` with exit code 3 in
+the report and journal summary. A delivery failure, combined failure or
+fatal evaluator error fails the unit.
 
 ## Clock
 
@@ -480,7 +537,50 @@ can drive the clock.)
 
 ## Report
 
-Every pass writes `report.json` beside the state file (atomically): rules
+`--build-info` advertises `report_exit_fields`. By default `evaluate` returns
+0 for clean completion, 3 for input or delivery failure, and 1 for a fatal
+evaluator error. Service mode separates units that keep publishing an
+input fault from a failed evaluator or delivery.
+
+Completed passes record `exit_code`, `exit_class` (`clean`, `input_error`,
+`delivery_error`, or `input_and_delivery_error`), and `first_error` (one line,
+or null on success). The first failure follows report order: inputs, intents,
+dropped triggers, unresolved deliveries, digest, then `intent_log_error` (null
+unless the append failed). A successful retry clears the error. Intent-log
+append finishes before the completed report is published, so a failed append
+cannot leave a fresh report claiming clean completion.
+
+A pass that fails before preparing its full report for publication leaves any
+prior report and `evaluated_at` unchanged, or writes no report if none existed.
+Once the full same-pass evaluation is assembled, attention keeps that prepared
+snapshot before attempting publication. The atomic writer can rename the new
+report and then fail opening or syncing its parent directory. On a publication
+error or later error, attention attempts to mark that same prepared evaluation
+with `exit_code: 1`, `exit_class: "evaluator_error"` and `first_error`, preserving
+its evaluation payload and timestamp. It does not invent observations for an
+early or unperformed pass, or refresh an earlier pass's timestamp.
+
+This correction is best-effort. If correction I/O also fails, a prior or
+uncorrected report can remain visible, or corrected bytes may be visible without
+confirmed directory durability. Every such write failure stays fatal and is
+reported on stderr; final-exit consistency is not guaranteed under arbitrary
+I/O failure. The writer's fsync requirements are unchanged. Configuration and
+lock refusals leave another pass's report untouched. Consumers must check
+`evaluated_at`, current inputs and dry-run scope; service state is a separate
+observation.
+Older producers without these fields cannot establish affirmative clean
+completion from saved reports. Current inputs alone do not substitute for it.
+
+`persistent_incidents` lists active episodes open at least 24 hours since
+their trigger, oldest first. Each entry has its incident reference, age
+and current observation. An unknown or suspended episode is still open.
+`suppressed_notifications` counts and identifies held retry and recovery
+decisions for the pass. A waiting retry includes its route, transition,
+event, and next eligible time. The unresolved delivery stays visible
+during that wait. A pending metric rule holds an existing episode and
+breaks its clear interval. Its report entry counts the hold decision.
+
+Every completed pass writes `report.json` beside the state file (atomically): rules
 with their effective class and thresholds, each input with its status
 (`ok`, `not_current`, `unavailable`), fault classes (`causes`), identity
 and error, each condition with
@@ -495,6 +595,307 @@ continues from the saved state; on a fresh install there is none, so it
 shows no intents until a condition has persisted past its bound across real
 passes.
 
+## Estate: services doing their jobs
+
+`[inputs.estate] path = "/var/lib/constellation-estate/estate.json"` (and an
+optional `max_age_seconds`, default 600) reads the estate collector's
+`constellation.estate/v1` document. See `estate/README.md`. A nonempty site
+name in the report must match Attention's configured site. A mismatch
+holds existing estate conditions and reports an `unrecognised` input
+fault naming both sites. Reports with an omitted or empty site name
+continue to use the configured site. Each service is one condition,
+`service:service-not-doing-its-job:<name>`:
+
+- `DOWN` or `DEGRADED` is present. After 600 s a notice is sent, and its text
+  ends with the service's own reason (for example `Now: stream_coverage
+  STALE; cursor_continuity STALE`).
+- `OK`, and a declared `PAUSED`, are clear. A pause never alerts. The daily
+  digest lists it under "Declared paused" with its start date.
+- `UNKNOWN` holds the service's existing condition. A document older than
+  `max_age_seconds` or dated more than 60 seconds ahead when the evaluator
+  reads it holds all its conditions. The input is reported `not_current`
+  with cause `stale`.
+
+The rule is notice-only. Slack is the operator's channel, and the rule is not
+in NQ's page anchor set.
+
+One estate condition pages: `remediation-journal-critical`,
+`service:remediation-journal-critical:remediation-consumer`, over the same
+input. The remediation consumer's `--status` reports
+`remediation.journal.generations-headroom` `ABSENT` at 12 sealed journal
+segments and `remediation.journal.generations-critical` `ABSENT` at 15; it
+refuses at 16. At 12 the service is `DEGRADED` and only the
+`service-not-doing-its-job` notice goes out. At 15 the page rule reads the
+row's `generations-critical` concern itself:
+
+- `ABSENT` is present. After 600 s it pages (v2 on `page_route`, notice copy
+  on `notice_route`), and its text ends with the concern's reason, which names
+  the count (`Now: remediation-consumer: 15 sealed segments present
+  (threshold 15, refusal at 16); operator custody due.`).
+- `PRESENT` is clear; the page resolves after 120 s of it.
+- Unknown, holding an open page and never resolving it: no
+  `remediation-consumer` row, a row without that concern (the consumer is
+  down, so its status was not read), any other state (`STALE`, `UNKNOWN`,
+  `MISSING_REQUIRED_OBSERVATION`), or a stale document. A declared pause is
+  not a clear here: suspend the rule if the page is unwanted.
+
+### service-not-doing-its-job
+
+Open the estate dashboard row or `estate.json` for the named service:
+
+- **DOWN** names the unit or container that is not running.
+- **DEGRADED** names the required concerns of the project's own status
+  contract that are not `PRESENT`.
+
+Fix the service. If the outage is deliberate, declare it paused in the
+registry, with a reason, rather than letting it alert.
+
+## Metric alerts: vmalert as an input
+
+`[inputs.metric_alerts] path = "/var/lib/constellation-metric-alerts/metric-alerts.json"`
+(optional `label`, default `metric_alerts`; `max_age_seconds` and
+`max_evaluation_age_seconds`, default 300) reads the document
+`estate/metric-alerts-collect.py` writes from vmalert's `/api/v1/rules`: every
+loaded alerting rule with its definition identity, state (`firing`, `pending`,
+`inactive`), health, last evaluation time and alert instances. Conventional
+metric alerting (node_exporter, VictoriaMetrics, vmalert on observer) thereby
+reaches the same conditions, notices, incidents and digest as every other
+input, without a compiled NQ profile per observation. NQ is not bypassed:
+delivery is still `nq notification submit`, and NQ remains the path when a
+condition needs qualified evidence. Ordinary monitoring does not require NQ
+qualification by default.
+
+A rule opts in with the label `attention: "true"` in its rule file; nothing
+else in vmalert changes, and Alertmanager routing (`notify`) is independent.
+Each opted-in rule is one condition,
+`host_posture:metric-alert-firing:<alert name as a token>`
+(`HostSwapExhausted` is `host-swap-exhausted`):
+
+- `firing` is present. After 60 s a notice is sent (vmalert's own `for`
+  hold has already elapsed), and its text carries the alert's own summary per
+  firing instance, with the instance's `site` and `instance` labels.
+- `pending` and `inactive` are clear, when the rule is evaluable.
+- A document older than `max_age_seconds` holds all its incidents
+  (`stale`). A rule whose health is other than `ok` or whose
+  `last_evaluation` is older than `max_evaluation_age_seconds` before the
+  document or more than 60 seconds after it is `indeterminate`. An unknown
+  rule state is `unrecognised`. Attention holds affected rule incidents and
+  continues evaluating the other rules in the document.
+- When the document's effective policy identity is not the declared one
+  (`declared_policy_sha256`, computed from the deployment repository's
+  `declared-vmalert-policy.json` exactly as the estate registry pins it), a
+  firing alert is still present, but no rule is clear: a changed
+  definition's silence is not recovery (`unrecognised`).
+- An inactive rule whose query fetched no series (vmalert's `lastSeriesFetched`
+  is 0: the metric is missing, or an `offset` window has no history yet on a
+  fresh store) is unknown, never clear, and faults nothing: it is warming up or
+  its source is absent, and the condition's note says so.
+- Per-site presence comes from the producer's `firing_sites` summary, computed
+  over every instance before instance detail is truncated, so a site whose
+  firing instance fell past the kept detail is still present.
+- No opted-in rule at all is `empty`; an unreadable file is `unreadable`.
+
+Resolved, missing, stale and unreachable are therefore four different things
+here, as for every input: only a current, healthy, declared rule that vmalert
+reports `inactive` or `pending` resolves a condition. A unit-scoped rule
+additionally needs its quiet-window companion (see "Unit-scoped OOM and
+restart evidence" below).
+
+When one vmalert evaluates rules for several sites (observer's does, for
+`reference`, `observer` and `testbed`; every alert instance carries a `site`
+label), a rule firing on one site must not be the rule firing on another.
+`sites = ["reference", "observer"]` (optional; at most 8 distinct site tokens of
+at most 48 bytes) keys each opted-in rule per listed site:
+`host_posture:metric-alert-firing:<alert name>.<site>`, so
+`host-swap-exhausted.observer` and `host-swap-exhausted.reference` trigger,
+hold and resolve on their own.
+
+- A (rule, site) condition is present when a firing instance of the rule is
+  labelled with that site, and clear when the rule is evaluable (as above)
+  and no firing instance carries that site. Unknown is as above, for every
+  site of the rule at once.
+- Its notice, note and reference carry that site's instances only
+  (`reference.site`).
+- A firing instance whose `site` is not listed, or that has no `site` label,
+  is counted (`reference.instances_other_sites`) and named in the note of the
+  rule's first listed site, but it is never a condition: the evaluator keys
+  what it was told to key.
+- A keyed target must still fit the 48-byte target bound; an alert name too
+  long to carry `.<site>` is rejected by admission (below).
+
+Absent `sites` (the default), each rule is one condition whatever its
+instances' sites, as above.
+
+### Unit-scoped OOM and restart evidence
+
+Use one reviewed vmalert definition per site, systemd unit and signal.
+Its labels include `attention: "true"`, `attention_site`,
+`attention_unit` (the full service unit), and `attention_signal`
+(`oom_kill` or `restart_loop`). The query must be scoped to that site and
+unit and retain source labels `site` and `systemd_unit` on its result.
+For an OOM rule the source must identify the victim unit. A restart rule
+uses its unit's restart counter. The host's `node_vmstat_oom_kill` counter
+continues to report host-wide activity.
+
+Attention checks the matching declared and loaded policy digests. A firing
+unit-scoped rule needs one complete instance with the declared site and
+unit. Unavailable, truncated or conflicting evidence holds the episode.
+An inactive rule starts the ordinary clear interval only when, in addition
+to confirmed series coverage, the report carries exactly one matching,
+healthy, fresh quiet-window companion for the same site and unit (value 1:
+a valid paired window with zero delta) evaluated at least as recently as the
+incident rule. An absent, filtered-empty, stale, older, unhealthy,
+conflicting or nonquiet companion is unknown and holds the episode; series
+counts alone never prove recovery. A pending metric result never confirms
+recovery of an open episode.
+
+Unit-scoped conditions are under component `service`. Their bounded
+target adds the unit and signal suffix (`.oom` or `.rst`) to the normal
+metric-alert target. Use a short distinct alert name so the combined
+target fits 48 bytes. The existing condition and definition report lists
+refusals. A unit-scoped trigger names the unit and signal on the ordinary
+notice route.
+
+Use the existing definition release procedure to declare intended policy
+bytes. The metric input's report lists loaded opted-in definitions with
+file, group, owner, purpose and runbook. Set the `owner`,
+`attention_reason` and `runbook` rule labels to populate those fields.
+The input lists both the loaded and declared policy digests. An absent
+label appears as null.
+
+### Admission of metric-alert definitions
+
+One invalid definition must not disable unrelated monitoring coverage. Each
+pass admits every opted-in definition on its own before evaluating it. A
+condition target is valid when it is 1..=48 bytes of `[a-z0-9._-]` starting
+with a letter or digit and does not look like a per-event identity (date,
+digest, long digit run).
+
+- An alert-name token (cut at 48 bytes) that is not valid rejects the
+  definition everywhere.
+- A site-keyed target `<token>.<site>` (never cut) that is not valid rejects
+  that (definition, site) only; the definition is still evaluated on every
+  listed site whose target fits.
+- Definitions whose tokens are equal are **all** rejected. Neither takes
+  over the target (document order decides nothing), so a condition one of
+  them had open is no longer reported: it is held unknown and the input is
+  `unreported` until the rule files are fixed.
+
+- A rejected definition is never a condition: it neither triggers nor clears
+  anything, and it is never silent. The input's report lists it in
+  `rejected_rules` (`{"fault": "metric_alerts.rule_rejected:<AlertName>",
+  "rule", "site", "target", "reason"}`, `site` null for a whole-definition
+  refusal, the reason with the byte count) and carries the class `rejected`
+  in `causes`.
+- The class `rejected` is the condition
+  `evaluator-input-unavailable:{label}.rejected`: a notice after 300 s whose
+  text names every rejected definition first (`Now: rejected rules: A
+  (site), B; see report.json metric_alerts.rejected_rules.`), so the names
+  and the incident reference fit the notice bound; the byte detail is in the
+  condition's note and `rejected_rules`. The daily digest restates it under
+  "Rejected definitions" even when the input is otherwise current. It is
+  one condition per input, not per definition: the very name that was
+  rejected cannot be a bounded target. A second rejection while the first is
+  open joins the same condition (and its report row and note) without a new
+  notice, and fixing one while another remains resolves nothing.
+- Every other definition is evaluated as usual. The input's `status` stays
+  `ok` (`not_current` only for its own other faults), so its other fault
+  classes clear and resolve normally.
+- The pass exits 3 while any definition is rejected: it is an input problem.
+  The report tells it from an unavailable input: `status: "ok"`, `causes:
+  ["rejected"]` and `rejected_rules`, against `not_current`/`unavailable` with
+  their own classes.
+- There is no cache of a last known-good definition set. When the effective
+  policy is not the declared one, the drift semantics above stand (a firing
+  alert still triggers, nothing clears) and rejections are reported beside
+  the drift.
+
+The ServiceMetricsObservationNeedsAttention case (2026-10-22 testbed drill):
+its token `service-metrics-observation-needs-attention` is 43 bytes, and
+keyed by site it becomes `service-metrics-observation-needs-attention.testbed`,
+51 bytes (`.reference`: 54). Before this admission it faulted the whole input
+`untargetable`; now only that definition is rejected.
+
+**Refuse it before deployment.** `estate/metric-alerts-collect.py
+--check-targets --declared declared-vmalert-policy.json --key-site <site>
+[--key-site ...]` applies the same derivation to the declared policy the
+producer carries and exits 1, naming each rule, if any would be rejected
+(see `estate/README.md`). Run it with the evaluator's `sites` wherever a rule
+set is rendered or tested. `estate/fixtures/metric-alert-targets-v1.json`
+holds both implementations to the same derivation.
+
+The rule is notice-only and not in NQ's page anchor set. The condition's
+component is `host_posture` (the NQ v2 contract's closed set has no
+"metrics"; the alerts this input exists for describe the host) and the
+reference carries the alert's own labels, including `area` and `runbook`.
+
+### metric-alert-firing
+
+The notice names the vmalert alert and its summary per instance. Open the
+alert in vmalert (`/vmalert/alerts` on the evaluating host) and follow the
+rule's `runbook` label to its Cartography `RUNBOOKS.md` anchor (for the
+`host-pressure` group: PSI, swap, the largest cgroups and SQLite `-wal`
+files). A firing metric alert is an observation from node_exporter, not
+qualified evidence about the host: confirm on the host before acting, and
+do not tune the rule to silence it.
+
+## Suspensions
+
+```toml
+[[suspensions]]
+rule = "sqlite-health"
+target = "sqlite.freelist-labeler"   # optional; absent = every target of the rule
+owner = "constellation-operator"
+reason = "Driftwatch is declared paused; its store is frozen"
+resume_when = "Driftwatch resumes ingest"
+since = "2026-10-14"
+```
+
+A suspension is a declared, owned decision not to evaluate one definition for
+now. **Suspended is not healthy.** The condition is held exactly as it is: an
+open condition stays open, and no recovery is claimed, so nothing resolves.
+Nothing triggers while suspended. Each pass reports the condition with
+`"suspended": {owner, reason, resume_when, since}`. The daily digest lists it
+under "Suspended", apart from the active conditions. Removing the stanza
+resumes normal evaluation, and a condition that has recovered by then
+resolves as recovered. `check-config` refuses a suspension of an unknown rule,
+or one without an owner, reason, resume condition or start date.
+
+## Intent log
+
+Every delivery outcome of a pass (trigger or resolve, notice or page, accepted
+or not) is also appended to `intents.jsonl` beside the state, stamped with the
+pass time. The newest 1 MiB is kept, with one rotated `.1` file. A condition
+that settles is forgotten in the same pass that sends its resolve. The log is
+how a consumer, such as constellation-incidents, still sees that resolve. A
+failed append is a delivery problem: the pass exits 3 with
+`intent_log_unwritable`.
+
+## Daily digest
+
+Each trigger is notified once and an accepted notice is never resent, so
+a condition that stays active is silent after its first message. With
+
+```toml
+[digest]
+at_utc = "00:40"
+```
+
+the first pass after that UTC time each day sends one notice on
+`notice_route`. When inputs are stale or otherwise unavailable, the
+digest leads with their labels and fault classes. The input fault list
+has its own limit within the 512-byte summary budget, leaving room for
+open episodes. Episodes at least 24 hours old appear before shorter
+ones, with age and whether the latest observation is present, held, or
+confirming clear. Shorter episodes list pages first. An ellipsis marks
+truncated text. See `inputs`, `persistent_incidents`, and `conditions`
+in `report.json` for the full details. A failed or refused digest is
+retried after 900 s. An accepted one is sent once that day. The attempt
+is recorded in `digest.json` beside the state file, not in `state.json`, and
+appears as `digest` in that pass's report. A missing digest means the
+evaluator or its delivery is not working. Without `[digest]` nothing is
+sent.
+
 ## Runbook anchors owned here
 
 ### memory-pressure
@@ -502,6 +903,29 @@ passes.
 NQ's `nq.host_memory` detector reports `/proc/pressure/memory` `some avg60`
 at or above 10 % (stall pressure, not memory used). Look at PSI, the largest
 resident processes and recent deploys. Do not tune the detector to silence it.
+
+### io-pressure
+
+NQ's `nq.host_io` detector reports `/proc/pressure/io` `full avg60` at or
+above 25 %: for a quarter of the last minute every non-idle task was stalled
+on I/O (NQ #28; reference-host ran at 45–67 % for a day during Monitor #22
+while a 1.6 GB SQLite write-ahead log was being re-read). Look at PSI, the
+`-wal` files under `/var/lib`, processes in D state (`ps -eo stat,pid,comm |
+grep '^D'`) and recent deploys. Do not tune the detector to silence it. The
+`some` figure is not used: one stalled task at a time is a busy disk, not a
+stalled machine.
+
+### remediation-journal-critical
+
+The remediation consumer holds 15 or more sealed journal segments, one below
+its refusal at 16; after the next seal it refuses every pass and bounded
+remediation stops. Follow the consumer's segment custody procedure
+(`packaging/remediation/README.md`, "Segment custody and retention") now,
+oldest segment first: check each segment's link count and its sidecar's
+length and digest, copy it off the host, and move it out of the state
+directory. The page resolves after the estate row shows
+`generations-critical` `PRESENT` (fewer than 15) for 120 s; the
+`generations-headroom` notice stays until fewer than 12 remain.
 
 ### sqlite-health
 
@@ -513,7 +937,7 @@ as the owning account. Never edit the store to clear it.
 **Input requirement: one file per reference.** Each `[[inputs.saved_checks]]`
 entry reads exactly one raw `nq --json saved-check evaluate REF
 --evaluation-id ...` document, written atomically by the check's own timer.
-On the Linode that is `/var/lib/nq-ops-results/<reference>.json`. The
+On the reference host that is `/var/lib/nq-ops-results/<reference>.json`. The
 reader uses the top-level `reference` (if present it must equal the
 configured reference, otherwise the input is unavailable), `outcome`,
 `evaluation_id` and `detail.read_attempted_at` (age against
@@ -540,9 +964,10 @@ classes in `causes` and the detail in `error`:
 | `stale` | NQ snapshot older than `max_age_seconds`, or an evaluation-history page that is not complete or whose upper bound moved; a watcher whose last collection (status export) or newest evaluation (evaluation history) is older than `stale_after_seconds` at the snapshot's `generated_at` (default 180 s; a stopped nqd still answers from its store, so this is the only daemon-down signal); a saved-check result older than `max_age_seconds` |
 | `unrecognised` | an NQ evaluation with an unrecognised profile id or version, or that cannot be parsed; a saved-check result without a valid `read_attempted_at` |
 | `untargetable` | a systemd unit with no bounded target class |
-| `indeterminate` | a detector on a current export that cannot evaluate (for example `cannot_evaluate`); a saved-check result that is `refused`, `missing` or `claimed` |
+| `rejected` | metric alerts only: a definition admission refused, listed in `rejected_rules`; the input stays `ok` for its other definitions (see [Admission](#admission-of-metric-alert-definitions)) |
+| `indeterminate` | a status-export watcher without an admitted collection outcome; a detector on a current export that cannot evaluate (for example `cannot_evaluate`); a saved-check result that is `refused`, `missing` or `claimed` |
 | `unreported` | an open condition the input no longer reports |
-| `empty` | no closed Nightshift cycle yet |
+| `empty` | no closed Nightshift cycle yet; an estate document listing no services; a metric alerts document with no rule labelled `attention: "true"` |
 
 Each class notifies after it has persisted 300 s. While the input has any
 fault, a class it is not showing now is unknown, not clear, so a fault that
@@ -559,10 +984,11 @@ key format (`{label}` alone) is resolved once as "no longer evaluated".
 
 These are operator acceptance items.
 
-- **Nothing watches the evaluator.** A pass that cannot run (a malformed
+- **Nothing watches the evaluator** except, when `[digest]` is configured,
+  the operator noticing a missing daily digest. A pass that cannot run (a malformed
   `state.json`, which is never replaced; the lock; a clock that moved
   backwards) exits 1 with no report and no notification, every minute,
-  indefinitely; exit 3 is likewise only a failed oneshot unit. An NQ
+  indefinitely. An NQ
   `nq.systemd_unit` watcher cannot see it, because the unit is inactive
   between passes. The liveness signal is the age of `report.json`
   (`evaluated_at`, rewritten by every completed pass): the status site or
@@ -574,9 +1000,11 @@ These are operator acceptance items.
   recovery. Restoring the configuration re-pages as a new incident after the
   bound.
 - A removed or renamed NQ watcher holds its page open (unknown), keeps the
-  NQ input `not_current` (`unreported`) and every pass exits 3 until the
-  watcher returns. Disabling `service-down` clears it but resolves every
-  service-down page. Below-bound conditions of a removed watcher stay in the
+  NQ input `not_current` (`unreported`) and every pass exits 3, until either
+  the watcher returns or the operator lists its target in
+  `[inputs.nq_status] retired_targets = ["unit.service"]` (with the watcher id
+  in `retired_instances`). A retired target's open condition then resolves as
+  "no longer evaluated; recovery not observed". Below-bound conditions of a removed watcher stay in the
   state (unknown, harmless) until the watcher returns.
 - Watching a unit with no bounded target class (templated, escaped or long
   names) keeps the NQ input `not_current` (`untargetable`) permanently. It
@@ -601,7 +1029,7 @@ These are operator acceptance items.
   NQ answers with the old record instead of creating a new one. The odds
   are negligible; it is listed for completeness.
 - Saved checks need the per-reference `<reference>.json` writer deployed on
-  the Linode; without it `sqlite-health` never fires and the input notice is
+  the reference host; without it `sqlite-health` never fires and the input notice is
   permanent.
 - A pass submits in order, triggers first. If a route hangs, each attempt
   costs up to `command_timeout_seconds`; with more submissions than

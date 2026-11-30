@@ -4,21 +4,33 @@ use serde::Serialize;
 
 use crate::registry::REGISTRY_VERSION;
 
+include!(concat!(env!("OUT_DIR"), "/build_identity.rs"));
+
 /// The oldest NQ whose intent contract this build speaks (`response_class`).
 pub const MINIMUM_NQ: &str = "0.2.2";
 pub const BUILD_INFO_SCHEMA: &str = "constellation.attention_build_info.v1";
+
+/// Final completion fields in published pass reports. This backport does not
+/// advertise the newer route, delivery-exit-code or evaluator capabilities.
+pub const REPORT_EXIT_FIELDS: &str = "report_exit_fields";
+/// Only the backported report capability is advertised by this build.
+pub const CAPABILITIES: &[&str] = &[REPORT_EXIT_FIELDS];
 
 #[derive(Debug, Serialize)]
 pub struct BuildInformation {
     pub schema: &'static str,
     pub name: &'static str,
     pub version: &'static str,
-    /// `MONITOR_SOURCE_COMMIT`, else `git rev-parse HEAD` at build time,
-    /// else `unavailable`.
+    /// Explicit `MONITOR_SOURCE_COMMIT`, else `unavailable`.
     pub source_commit: &'static str,
     pub registry: &'static str,
     pub minimum_nq: &'static str,
     pub rustc: &'static str,
+    pub build_id: Option<&'static str>,
+    pub target: &'static str,
+    pub debug_assertions: bool,
+    /// Additive v1 field; older producers may omit it.
+    pub capabilities: &'static [&'static str],
 }
 
 #[must_use]
@@ -27,10 +39,20 @@ pub const fn build_information() -> BuildInformation {
         schema: BUILD_INFO_SCHEMA,
         name: env!("CARGO_PKG_NAME"),
         version: env!("CARGO_PKG_VERSION"),
-        source_commit: env!("CONSTELLATION_ATTENTION_SOURCE_COMMIT"),
+        source_commit: match SOURCE_COMMIT {
+            Some(value) => value,
+            None => "unavailable",
+        },
         registry: REGISTRY_VERSION,
         minimum_nq: MINIMUM_NQ,
-        rustc: env!("CONSTELLATION_ATTENTION_RUSTC"),
+        rustc: match RUSTC {
+            Some(value) => value,
+            None => "unavailable",
+        },
+        build_id: BUILD_ID,
+        target: TARGET,
+        debug_assertions: cfg!(debug_assertions),
+        capabilities: CAPABILITIES,
     }
 }
 
@@ -53,6 +75,10 @@ mod tests {
         assert_eq!(value["name"], "constellation-attention");
         assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(value["registry"], REGISTRY_VERSION);
+        assert_eq!(
+            value["capabilities"],
+            serde_json::json!(["report_exit_fields"])
+        );
         let commit = value["source_commit"].as_str().unwrap();
         assert!(
             commit == "unavailable"

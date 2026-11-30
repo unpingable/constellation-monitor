@@ -15,6 +15,9 @@ use tempfile::TempDir;
 const T0: i64 = 1_790_942_400; // 2026-10-02T12:00:00Z
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 
+#[path = "support/nq_failure_precedence.rs"]
+mod nq_failure_precedence;
+
 fn rfc3339(seconds: i64) -> String {
     use time::format_description::well_known::Rfc3339;
     time::OffsetDateTime::from_unix_timestamp(seconds)
@@ -875,12 +878,154 @@ fn command_error_is_recorded_and_retried_with_the_same_bytes() {
         state["conditions"][UNKNOWN_ROOT]["last_intent"]["notice"]["outcome"],
         "command_error"
     );
+    let report = harness.report();
+    assert_eq!(report["exit_code"], 3);
+    assert_eq!(report["exit_class"], "delivery_error");
+    assert!(
+        report["first_error"]
+            .as_str()
+            .unwrap()
+            .contains("notification condition target_class is refused")
+    );
     fs::remove_file(harness.path("fake/command_error")).unwrap();
     set(&harness, "root", ProjectedStateV1::Unknown, T0 + 1600);
     harness.evaluate(T0 + 1600);
     let calls = harness.calls();
     assert_eq!(calls.len(), 1);
     assert!(calls[0].contains("reference-host-posture-unknown-root-trigger-1790943060"));
+    assert_eq!(harness.report()["exit_class"], "clean");
+    assert!(harness.report()["first_error"].is_null());
+}
+
+#[test]
+fn report_classifies_input_and_delivery_failures_and_keeps_one_error_line() {
+    let mut harness = Harness::new();
+    harness.page_route = false;
+    harness.host_posture("root");
+    let output = harness.evaluate_at(T0, &[]);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(harness.report()["exit_code"], 3);
+    assert_eq!(harness.report()["exit_class"], "input_error");
+    assert!(
+        harness.report()["first_error"]
+            .as_str()
+            .unwrap()
+            .starts_with("input root:")
+    );
+
+    harness.fake("command_error", "");
+    let output = harness.evaluate_at(T0 + 360, &[]);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(harness.report()["exit_class"], "input_and_delivery_error");
+    assert_eq!(
+        harness.report()["first_error"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn report_includes_intent_log_failure_in_the_same_pass() {
+    let mut harness = Harness::new();
+    harness.page_route = false;
+    harness.host_posture("root");
+    set(&harness, "root", ProjectedStateV1::Unknown, T0);
+    harness.evaluate(T0);
+    // This is fallible work that the deployed producer ran after publishing
+    // report.json. A directory blocks the real append independently of uid.
+    fs::create_dir(harness.path("state/intents.jsonl")).unwrap();
+    set(&harness, "root", ProjectedStateV1::Unknown, T0 + 660);
+    let output = harness.evaluate_at(T0 + 660, &[]);
+    assert_eq!(output.status.code(), Some(3));
+    let report = harness.report();
+    assert_eq!(report["exit_code"], 3);
+    assert_eq!(report["exit_class"], "delivery_error");
+    assert_eq!(report["intents"].as_array().unwrap().len(), 1);
+    assert_eq!(report["intents"][0]["outcome"], "accepted");
+    assert!(
+        report["first_error"]
+            .as_str()
+            .unwrap()
+            .starts_with("intent_log_unwritable")
+    );
+}
+
+#[test]
+fn repeated_fatal_passes_preserve_the_last_completed_report() {
+    let mut harness = Harness::new();
+    harness.raw("[digest]\nat_utc = \"13:00\"\n");
+    assert_eq!(harness.evaluate(T0)["exit_code"], 0);
+    let prior = fs::read(harness.path("state/report.json")).unwrap();
+    fs::create_dir(harness.path("state/digest-intent.json")).unwrap();
+    for offset in [3600, 3660] {
+        let output = harness.evaluate_at(T0 + offset, &[]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(fs::read(harness.path("state/report.json")).unwrap(), prior);
+    }
+}
+
+#[test]
+fn a_fatal_pass_before_any_completed_report_writes_none() {
+    let harness = Harness::new();
+    fs::write(harness.path("state/state.json"), b"broken").unwrap();
+    for offset in [0, 60] {
+        let output = harness.evaluate_at(T0 + offset, &[]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(!harness.path("state/report.json").exists());
+    }
+}
+
+#[test]
+fn post_rename_report_sync_failure_marks_same_pass_fatal_when_visible() {
+    struct RestoreDirectoryMode(PathBuf);
+    impl Drop for RestoreDirectoryMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let mut harness = Harness::new();
+    harness.page_route = false;
+    harness.host_posture("root");
+    set(&harness, "root", ProjectedStateV1::Healthy, T0);
+    // Non-dry evaluation saves state through the same writer first. Restrict
+    // only its separate dry-run report directory, so the failure is publication.
+    let report_dir = harness.path("state/dry-run");
+    fs::create_dir(&report_dir).unwrap();
+    let restore = RestoreDirectoryMode(report_dir.clone());
+    fs::set_permissions(&report_dir, fs::Permissions::from_mode(0o300)).unwrap();
+    // This native control requires an ordinary non-root account: write+execute
+    // permits temp creation/rename, while opening the directory for fsync fails.
+    assert_eq!(
+        fs::File::open(&report_dir).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let output = harness.evaluate_at(T0, &["--dry-run"]);
+    drop(restore);
+    assert_eq!(
+        fs::metadata(&report_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot write"));
+    let report: Value =
+        serde_json::from_slice(&fs::read(report_dir.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["evaluated_at"], rfc3339(T0));
+    assert_eq!(report["dry_run"], true);
+    assert_eq!(report["inputs"][0]["status"], "ok");
+    assert_eq!(report["exit_code"], 1);
+    assert_eq!(report["exit_class"], "evaluator_error");
+    assert!(
+        report["first_error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot write")
+    );
+    assert!(!harness.path("state/state.json").exists());
+    assert!(harness.calls().is_empty());
 }
 
 #[test]
@@ -957,14 +1102,18 @@ fn rules_lists_the_closed_registry() {
             "nq-no-fresh-acquisition",
             "service-down",
             "memory-pressure",
+            "io-pressure",
             "nightshift-recurrence-missing",
             "sqlite-health",
+            "service-not-doing-its-job",
+            "remediation-journal-critical",
+            "metric-alert-firing",
             "evaluator-input-unavailable",
             "docket-unsettled",
             "ag-executor-unavailable",
         ]
     );
-    assert_eq!(value["rules"][8]["disabled"], "input not deployed");
+    assert_eq!(value["rules"][12]["disabled"], "input not deployed");
 }
 
 #[test]
@@ -1514,6 +1663,96 @@ fn unrecognised_host_memory_version_is_not_current() {
             .as_str()
             .unwrap()
             .contains("unrecognised profile \"nq.host_memory\" version 2")
+    );
+}
+
+/// NQ #28: an `nq.host_io` evaluation feeds `io-pressure` the way
+/// `nq.host_memory` feeds `memory-pressure`: present opens the condition
+/// row, explicitly absent clears it, and the profile is read only at the
+/// version it was qualified against.
+#[test]
+fn io_pressure_from_an_nq_host_io_evaluation() {
+    let (harness, status) = nq_status_harness();
+    let t = at("2026-10-02T21:32:17Z");
+    let with_io = |state: &str, version: u64| {
+        retimed("healthy.json", t, |value| {
+            let components = value["components"].as_array_mut().unwrap();
+            let mut cloned = Vec::new();
+            for component in components.iter() {
+                let memory = component["kind"] == "instance" && component["id"] == "host-memory"
+                    || component["kind"] == "evaluation"
+                        && component["detail"]["result"]["context"]["instance_id"] == "host-memory";
+                if !memory {
+                    continue;
+                }
+                let text = serde_json::to_string(component)
+                    .unwrap()
+                    .replace("host-memory", "io-host")
+                    .replace("nq.host_memory.pressure_stall", "nq.host_io.pressure_stall")
+                    .replace("nq.host_memory_scope.v1", "nq.host_io_scope.v1")
+                    .replace("\"nq.host_memory\"", "\"nq.host_io\"")
+                    .replace("\"host_memory\"", "\"host_io\"")
+                    .replace("memory_pressure_stall", "io_pressure_stall")
+                    .replace(
+                        "2b007ccd-a213-45a1-823a-db4746d51580",
+                        "2b007ccd-a213-45a1-823a-db4746d5ffff",
+                    );
+                let mut clone: Value = serde_json::from_str(&text).unwrap();
+                if clone["kind"] == "evaluation" {
+                    clone["detail"]["result"]["result"]["state"] = json!(state);
+                    clone["detail"]["result"]["profile"]["profile"]["version"] = json!(version);
+                }
+                cloned.push(clone);
+            }
+            assert_eq!(
+                cloned.len(),
+                2,
+                "fixture must carry the memory instance and evaluation"
+            );
+            components.extend(cloned);
+        })
+    };
+    write_status(&status, &with_io("present", 1));
+    let report = harness.evaluate(t + 3);
+    assert_eq!(
+        report["inputs"][0]["status"], "ok",
+        "{}",
+        report["inputs"][0]
+    );
+    let io: Vec<&Value> = report["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["id"].as_str().unwrap().contains(":io-pressure"))
+        .collect();
+    assert_eq!(io.len(), 1, "{:?}", report["conditions"]);
+    assert_eq!(io[0]["observation"], "present", "{}", io[0]);
+    assert_eq!(io[0]["rule"], "io-pressure");
+    assert!(
+        intents(&report).is_empty(),
+        "a notice needs 600 s of persistence"
+    );
+    write_status(&status, &with_io("explicitly_absent", 1));
+    let report = harness.evaluate(t + 63);
+    assert_eq!(report["inputs"][0]["status"], "ok");
+    assert!(
+        !report["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"].as_str().unwrap().contains(":io-pressure")
+                && c["observation"] == "present"),
+        "{:?}",
+        report["conditions"]
+    );
+    write_status(&status, &with_io("present", 2));
+    let report = harness.evaluate(t + 123);
+    assert_eq!(report["inputs"][0]["status"], "not_current");
+    assert!(
+        report["inputs"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("unrecognised profile \"nq.host_io\" version 2")
     );
 }
 
@@ -3034,6 +3273,224 @@ fn filesystem_capacity_version_is_checked() {
 
 // Fifth review regressions (evaluation-history mode).
 
+/// Retained evaluations are historical data, not a declaration that their
+/// explicitly retired watcher still supplies an input.
+#[test]
+fn retired_nq_filesystem_rows_do_not_make_active_inputs_stale() {
+    let t = at("2026-10-02T21:32:17Z");
+    for history in [false, true] {
+        let (mut harness, status) = if history {
+            (history_harness(300), None)
+        } else {
+            let (harness, status) = nq_status_harness();
+            (harness, Some(status))
+        };
+        let retirement = "retired_instances = [\"fs-zonestorage\"]\n";
+        harness.raw(retirement);
+        if let Some(status) = &status {
+            let value = retimed("healthy.json", t, |value| {
+                for component in value["components"].as_array_mut().unwrap() {
+                    if component["kind"] == "instance" && component["id"] == "fs-root-capacity" {
+                        component["id"] = json!("fs-zonestorage");
+                        component["observed_at"] = json!(rfc3339(t - 1000));
+                    }
+                    if component["kind"] == "evaluation"
+                        && component["detail"]["result"]["context"]["instance_id"]
+                            == "fs-root-capacity"
+                    {
+                        let envelope = &mut component["detail"]["result"];
+                        envelope["context"]["instance_id"] = json!("fs-zonestorage");
+                        envelope["evaluated_at"] = json!(rfc3339(t - 1000));
+                    }
+                }
+            });
+            write_status(status, &value);
+        } else {
+            append_round(&harness, t, |envelope| {
+                set_state(envelope, "unit-cron", "explicitly_absent");
+                if envelope["context"]["instance_id"] == "fs-root-capacity" {
+                    envelope["context"]["instance_id"] = json!("fs-zonestorage");
+                    envelope["evaluated_at"] = json!(rfc3339(t - 1000));
+                }
+                true
+            });
+        }
+        let report = harness.evaluate(t + 3);
+        assert_eq!(
+            report["inputs"][0]["status"], "ok",
+            "history={history}: {report}"
+        );
+        assert!(report["inputs"][0]["causes"].as_array().unwrap().is_empty());
+        assert!(
+            report["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|condition| {
+                    !condition["id"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with(":fs-zonestorage")
+                })
+        );
+        harness.extra_config = harness.extra_config.replace(retirement, "");
+        let report = harness.evaluate(t + 4);
+        assert_eq!(report["inputs"][0]["status"], "not_current", "{report}");
+        assert!(
+            report["inputs"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("fs-zonestorage")
+        );
+    }
+}
+
+/// Retirement needs an exact bounded instance identity; it does not exempt
+/// missing identities, malformed active evidence, or an undeclared watcher.
+#[test]
+fn retired_nq_instances_do_not_hide_active_or_unidentified_failures() {
+    let t = at("2026-10-02T21:32:17Z");
+    for history in [false, true] {
+        for (instance, malformed_profile) in [
+            (Some("fs-zonestorage"), true),
+            (Some("fs-other"), true),
+            (None, false),
+            (Some("bad\ninstance"), false),
+        ] {
+            let (mut harness, status) = if history {
+                (history_harness(300), None)
+            } else {
+                let (harness, status) = nq_status_harness();
+                (harness, Some(status))
+            };
+            harness.raw("retired_instances = [\"fs-zonestorage\", \"bad\\ninstance\"]\n");
+            let edit = |envelope: &mut Value| {
+                set_state(envelope, "unit-cron", "explicitly_absent");
+                if envelope["context"]["instance_id"] == "fs-root-capacity" {
+                    if let Some(instance) = instance {
+                        envelope["context"]["instance_id"] = json!(instance);
+                    } else {
+                        envelope["context"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("instance_id");
+                    }
+                    if malformed_profile {
+                        envelope["profile"]["profile"]["version"] = json!(999);
+                    }
+                }
+            };
+            if let Some(status) = status {
+                let value = retimed("healthy.json", t, |value| {
+                    for component in value["components"].as_array_mut().unwrap() {
+                        if component["kind"] == "evaluation" {
+                            edit(&mut component["detail"]["result"]);
+                        }
+                    }
+                });
+                write_status(&status, &value);
+            } else {
+                append_round(&harness, t, |envelope| {
+                    edit(envelope);
+                    true
+                });
+            }
+            let report = harness.evaluate(t + 3);
+            assert_eq!(
+                report["inputs"][0]["status"],
+                if instance == Some("fs-zonestorage") {
+                    "ok"
+                } else {
+                    "not_current"
+                },
+                "history={history}, instance={instance:?}: {report}"
+            );
+            if instance != Some("fs-zonestorage") {
+                let cause = if malformed_profile {
+                    "unrecognised"
+                } else {
+                    "untargetable"
+                };
+                assert!(
+                    report["inputs"][0]["causes"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!(cause))
+                );
+            }
+        }
+    }
+}
+
+/// Excluding an input lineage grants no recovery claim for its old condition.
+#[test]
+fn retired_nq_instance_requires_explicit_target_retirement_to_resolve() {
+    let (mut harness, status) = nq_status_harness();
+    let t = at("2026-10-02T21:32:17Z");
+    let disk = "constellation:reference:host_posture:host-disk:fs-root-capacity";
+    let present = |time| {
+        retimed("healthy.json", time, |value| {
+            for component in value["components"].as_array_mut().unwrap() {
+                if component["kind"] == "evaluation"
+                    && component["detail"]["result"]["context"]["instance_id"] == "fs-root-capacity"
+                {
+                    component["detail"]["result"]["result"]["state"] = json!("present");
+                }
+            }
+        })
+    };
+    for offset in (0..=960).step_by(60) {
+        write_status(&status, &present(t + offset));
+        harness.evaluate(t + offset + 3);
+    }
+    assert!(
+        harness
+            .calls()
+            .iter()
+            .any(|call| call.contains("host-disk-fs-root-capacity-trigger"))
+    );
+    harness.raw("retired_instances = [\"fs-root-capacity\"]\n");
+    for offset in [1020, 1200] {
+        write_status(&status, &present(t + offset));
+        harness.evaluate(t + offset + 3);
+    }
+    assert_eq!(harness.state()["conditions"][disk]["active"], true);
+    assert!(
+        !harness
+            .calls()
+            .iter()
+            .any(|call| call.contains("host-disk-fs-root-capacity-resolve"))
+    );
+    harness.raw("retired_targets = [\"fs-root-capacity\"]\n");
+    write_status(&status, &present(t + 1260));
+    let report = harness.evaluate(t + 1263);
+    assert!(
+        harness.state()["conditions"]
+            .get(disk)
+            .is_none_or(|condition| condition["active"] == false)
+    );
+    let record = report["intents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|intent| {
+            intent["condition_id"] == disk
+                && intent["route_role"] == "notice"
+                && intent["action"] == "resolve"
+        })
+        .unwrap()["notification_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sent: Value = serde_json::from_slice(&harness.submitted_intent(&record)).unwrap();
+    assert!(
+        sent["summary"]
+            .as_str()
+            .unwrap()
+            .contains("no longer evaluated; recovery not observed")
+    );
+}
+
 /// Fifth review H1: a watcher that stops evaluating stays stale after its
 /// records leave the window; it never "recovers" by scrolling out. When it
 /// returns, its unit is observed again and a later outage pages.
@@ -3768,4 +4225,2567 @@ fn held_page_with_stale_input_pages_at_window_expiry() {
             .any(|call| call.contains("pagerduty") && call.contains("-resolve-")),
         "{calls:?}"
     );
+}
+
+/// A condition that stays active is restated once a day after `at_utc`;
+/// a failed digest is retried after the resend interval, an accepted one is not.
+#[test]
+fn daily_digest_restates_active_conditions_once_a_day() {
+    let mut harness = Harness::new();
+    harness
+        .host_posture("root")
+        .raw("[digest]\nat_utc = \"00:40\"\n");
+    let midnight = T0 - T0.rem_euclid(86_400) + 86_400;
+    let mut at = midnight;
+    // Unknown persists past the 600 s bound before the digest time.
+    while at < midnight + 2400 {
+        set(&harness, "root", ProjectedStateV1::Unknown, at);
+        let report = harness.evaluate(at);
+        assert!(report.get("digest").is_none(), "no digest before 00:40Z");
+        at += 300;
+    }
+    harness.fake("next_state", "failed");
+    set(&harness, "root", ProjectedStateV1::Unknown, at);
+    let report = harness.evaluate(at);
+    let summary = report["digest"]["summary"].as_str().unwrap();
+    assert!(summary.starts_with("DIGEST reference "), "{summary}");
+    assert!(
+        summary.contains("page host-posture-unknown/root for "),
+        "{summary}"
+    );
+    assert!(summary.ends_with(". All inputs current."), "{summary}");
+    assert_eq!(report["digest"]["settled"], false);
+    let digests = |h: &Harness| {
+        h.calls()
+            .iter()
+            .filter(|c| c.contains("attention-digest"))
+            .count()
+    };
+    // Retried no sooner than the resend interval.
+    set(&harness, "root", ProjectedStateV1::Unknown, at + 300);
+    assert!(harness.evaluate(at + 300).get("digest").is_none());
+    harness.fake("next_state", "accepted");
+    set(&harness, "root", ProjectedStateV1::Unknown, at + 900);
+    assert_eq!(harness.evaluate(at + 900)["digest"]["settled"], true);
+    set(&harness, "root", ProjectedStateV1::Unknown, at + 3600);
+    assert!(
+        harness.evaluate(at + 3600).get("digest").is_none(),
+        "one accepted digest a day"
+    );
+    assert_eq!(digests(&harness), 2);
+    set(
+        &harness,
+        "root",
+        ProjectedStateV1::Unknown,
+        midnight + 86_400 + 2400,
+    );
+    assert!(
+        harness
+            .evaluate(midnight + 86_400 + 2400)
+            .get("digest")
+            .is_some(),
+        "next day"
+    );
+}
+
+fn write_estate(harness: &Harness, at: i64, services: &[(&str, &str, &str)]) {
+    let services: Vec<Value> = services
+        .iter()
+        .map(|(name, verdict, reason)| {
+            let mut s = serde_json::json!({"name": name, "verdict": verdict, "reason": reason, "since": rfc3339(T0)});
+            if *verdict == "PAUSED" {
+                s["declared"] = serde_json::json!({"state": "paused", "since": "2026-09-13", "reason": "operator pause"});
+            }
+            s
+        })
+        .collect();
+    let doc = serde_json::json!({"schema": "constellation.estate/v1", "site": "reference",
+        "generated_at": rfc3339(at), "services": services});
+    fs::write(
+        harness.path("estate.json"),
+        serde_json::to_vec(&doc).unwrap(),
+    )
+    .unwrap();
+}
+
+fn estate_harness() -> Harness {
+    let mut harness = Harness::new();
+    let path = harness.path("estate.json");
+    harness.raw(&format!("[inputs.estate]\npath = \"{}\"\n", path.display()));
+    harness
+}
+
+/// A service that is running but not doing its job is noticed after the
+/// persistence bound, and the notice says why; a declared pause never is.
+#[test]
+fn estate_degraded_service_triggers_with_reason_and_pause_stays_quiet() {
+    let harness = estate_harness();
+    let rows = [
+        (
+            "driftwatch",
+            "PAUSED",
+            "declared paused since 2026-09-13: operator pause",
+        ),
+        ("weatherwatch", "DEGRADED", "observation.loss DEGRADED"),
+        ("factsapi", "OK", "running"),
+    ];
+    for offset in [0, 300] {
+        write_estate(&harness, T0 + offset, &rows);
+        assert!(
+            intents(&harness.evaluate(T0 + offset)).is_empty(),
+            "below the 600 s bound"
+        );
+    }
+    write_estate(&harness, T0 + 660, &rows);
+    let report = harness.evaluate(T0 + 660);
+    let fired = intents(&report);
+    let id = "constellation:reference:service:service-not-doing-its-job:weatherwatch";
+    assert_eq!(
+        fired,
+        vec![(id.to_owned(), "notice".to_owned(), "trigger".to_owned())]
+    );
+    let record = report["intents"][0]["notification_id"].as_str().unwrap();
+    let sent: Value = serde_json::from_slice(&harness.submitted_intent(record)).unwrap();
+    let summary = sent["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("Now: observation.loss DEGRADED. Incident: inc-"),
+        "{summary}"
+    );
+    let quiet = report["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| !c["id"].as_str().unwrap().ends_with(":driftwatch") || c["active"] == false);
+    assert!(quiet, "a declared pause never triggers");
+    // Recovery resolves after the confirmation window.
+    let healthy = [rows[0], ("weatherwatch", "OK", "running"), rows[2]];
+    for offset in [720, 900] {
+        write_estate(&harness, T0 + offset, &healthy);
+        harness.evaluate(T0 + offset);
+    }
+    let state = harness.state();
+    assert!(
+        state["conditions"]
+            .get(id)
+            .is_none_or(|c| c["active"] == false),
+        "{state}"
+    );
+}
+
+/// A stale estate document changes no condition and marks the input not current.
+#[test]
+fn stale_estate_is_unknown_not_clear() {
+    let harness = estate_harness();
+    write_estate(&harness, T0, &[("pds", "DOWN", "docker pds is exited")]);
+    let report = harness.evaluate(T0 + 601);
+    assert!(intents(&report).is_empty());
+    let input = report["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "estate")
+        .unwrap()
+        .clone();
+    assert_eq!(input["status"], "not_current", "{input}");
+    assert!(
+        input["causes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "stale")
+    );
+}
+
+#[test]
+fn foreign_estate_cannot_resolve_a_local_service_incident() {
+    const INCIDENT: &str =
+        "constellation:reference:service:service-not-doing-its-job:communitywatch-index";
+    let harness = estate_harness();
+    let down = [("communitywatch-index", "DOWN", "systemd unit inactive")];
+    let healthy = [("communitywatch-index", "OK", "running")];
+    for offset in [0, 300, 660] {
+        write_estate(&harness, T0 + offset, &down);
+        harness.evaluate(T0 + offset);
+    }
+    assert_eq!(harness.state()["conditions"][INCIDENT]["active"], true);
+    write_estate(&harness, T0 + 720, &healthy);
+    assert!(intents(&harness.evaluate(T0 + 720)).is_empty());
+
+    write_estate(&harness, T0 + 900, &healthy);
+    let path = harness.path("estate.json");
+    let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    document["site"] = json!("crow");
+    fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+    let report = harness.evaluate(T0 + 900);
+    assert_eq!(
+        condition(&report, INCIDENT).unwrap()["active"],
+        true,
+        "foreign estate resolved the local incident"
+    );
+    assert_eq!(report["inputs"][0]["status"], "not_current");
+    let causes = report["inputs"][0]["causes"].as_array().unwrap();
+    assert!(causes.contains(&json!("unrecognised")));
+    assert_eq!(report["exit_class"], "input_error");
+    assert!(report["first_error"].as_str().unwrap().starts_with(
+        "input estate: estate document site \"crow\" does not match configured site \"reference\""
+    ));
+    assert_eq!(
+        condition(&report, INCIDENT).unwrap()["observation"],
+        "unknown"
+    );
+    assert!(intents(&report).is_empty());
+
+    write_estate(&harness, T0 + 960, &healthy);
+    assert_eq!(
+        intents(&harness.evaluate(T0 + 960)),
+        [(INCIDENT.into(), "notice".into(), "resolve".into())]
+    );
+}
+
+#[test]
+fn estate_without_a_named_site_retains_legacy_behavior() {
+    let harness = estate_harness();
+    let path = harness.path("estate.json");
+    for (offset, site) in [(0, None), (60, Some(""))] {
+        write_estate(&harness, T0 + offset, &[("pds", "OK", "running")]);
+        let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        if let Some(site) = site {
+            document["site"] = json!(site);
+        } else {
+            document.as_object_mut().unwrap().remove("site");
+        }
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let report = harness.evaluate(T0 + offset);
+        assert_eq!(report["inputs"][0]["status"], "ok", "{report}");
+    }
+}
+
+#[test]
+fn future_estate_verdict_cannot_resolve_an_open_service_incident() {
+    const INCIDENT: &str =
+        "constellation:reference:service:service-not-doing-its-job:communitywatch-index";
+    let harness = estate_harness();
+    let down = [("communitywatch-index", "DOWN", "systemd unit inactive")];
+    let healthy = [("communitywatch-index", "OK", "running")];
+    for offset in [0, 300, 660] {
+        write_estate(&harness, T0 + offset, &down);
+        harness.evaluate(T0 + offset);
+    }
+    assert_eq!(harness.state()["conditions"][INCIDENT]["active"], true);
+
+    write_estate(&harness, T0 + 720 + 60, &healthy);
+    let report = harness.evaluate(T0 + 720);
+    assert_eq!(
+        condition(&report, INCIDENT).unwrap()["observation"],
+        "clear"
+    );
+    assert!(intents(&report).is_empty());
+
+    write_estate(&harness, T0 + 900 + 61, &healthy);
+    let report = harness.evaluate(T0 + 900);
+    let row = condition(&report, INCIDENT).unwrap();
+    assert_eq!(row["observation"], "unknown");
+    assert_eq!(row["active"], true);
+    assert!(intents(&report).is_empty());
+    let input = &report["inputs"][0];
+    assert_eq!(input["label"], "estate");
+    assert_eq!(input["status"], "not_current");
+    assert_eq!(input["causes"], json!(["stale"]));
+    assert_eq!(input["error"], "estate document is 61 s in the future");
+
+    write_estate(&harness, T0 + 960, &healthy);
+    assert_eq!(
+        intents(&harness.evaluate(T0 + 960)),
+        [(INCIDENT.into(), "notice".into(), "resolve".into())]
+    );
+}
+
+#[test]
+fn estate_freshness_accounts_for_time_spent_reading_nq() {
+    let mut harness = estate_harness();
+    let status = harness.path("slow-status.json");
+    write_status(&status, &retimed("healthy.json", T0, |_| {}));
+    let command = script(
+        &harness,
+        "slow-nq",
+        &format!("sleep 2\ncat {}", status.display()),
+    );
+    harness.raw(&format!(
+        "[inputs.nq_status]\nlabel = \"nqd\"\ncommand = [\"{}\"]\n",
+        command.display()
+    ));
+    write_estate(
+        &harness,
+        T0 + 61,
+        &[("communitywatch-index", "OK", "running")],
+    );
+    let report = harness.evaluate(T0);
+    let input = report["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|input| input["label"] == "estate")
+        .unwrap();
+    assert_eq!(input["status"], "ok", "{input}");
+}
+
+#[test]
+fn crowded_digest_exposes_stale_estate_and_held_communitywatch_incident() {
+    let mut harness = estate_harness();
+    harness.raw("[digest]\nat_utc = \"12:00\"\n");
+    let mut rows = vec![("communitywatch-index", "DOWN", "systemd unit inactive")];
+    rows.extend(
+        [
+            "worker-a", "worker-b", "worker-c", "worker-d", "worker-e", "worker-f", "worker-g",
+            "worker-h",
+        ]
+        .map(|name| (name, "DEGRADED", "required observation absent")),
+    );
+    for offset in [0, 300, 660] {
+        write_estate(&harness, T0 + offset, &rows);
+        harness.evaluate(T0 + offset);
+    }
+
+    // The estate publication has stopped. Every episode stays open and
+    // the list is too long to leave the input fault at the end.
+    let report = harness.evaluate(T0 + 2 * 86_400);
+    assert!(intents(&report).is_empty());
+    let episodes = report["persistent_incidents"].as_array().unwrap();
+    assert_eq!(episodes.len(), rows.len());
+    assert_eq!(episodes[0]["target_class"], "communitywatch-index");
+    assert_eq!(episodes[0]["observation"], "unknown");
+    let digest = &report["digest"];
+    assert_eq!(digest["outcome"], "accepted");
+    let notification = digest["notification_id"].as_str().unwrap();
+    let sent: Value = serde_json::from_slice(&harness.submitted_intent(notification)).unwrap();
+    let summary = sent["summary"].as_str().unwrap();
+    assert!(summary.len() <= 512, "{summary}");
+    assert!(
+        summary.contains("Inputs not current: estate (stale)."),
+        "{summary}"
+    );
+    assert!(
+        summary.contains(
+            "LONG OPEN: service-not-doing-its-job/communitywatch-index for 1d 23h (held)"
+        ),
+        "{summary}"
+    );
+    assert!(summary.ends_with('…'), "{summary}");
+}
+
+/// The digest lists declared-paused services so a pause is never invisible.
+#[test]
+fn digest_lists_declared_paused_services() {
+    let mut harness = estate_harness();
+    harness.raw("[digest]\nat_utc = \"00:00\"\n");
+    write_estate(
+        &harness,
+        T0,
+        &[
+            ("driftwatch", "PAUSED", "declared paused"),
+            ("pds", "OK", "running"),
+        ],
+    );
+    let report = harness.evaluate(T0);
+    let summary = report["digest"]["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("Declared paused: driftwatch since 2026-09-13"),
+        "{summary}"
+    );
+}
+
+/// A removed watcher's open page closes once the operator retires its target:
+/// resolved as "no longer evaluated" (never as recovery), and the NQ input is
+/// current again so passes stop exiting 3.
+#[test]
+fn retired_target_resolves_a_removed_watchers_page() {
+    let (mut harness, status) = nq_status_harness();
+    let t = trigger_cron(&harness, &status);
+    let gone = |offset: i64| {
+        retimed("cron-down.json", t + offset, |value| {
+            value["components"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|component| {
+                    component["id"] != "unit-cron"
+                        && component["detail"]["result"]["context"]["instance_id"] != "unit-cron"
+                });
+        })
+    };
+    write_status(&status, &gone(60));
+    assert_eq!(
+        harness.evaluate_at(t + 63, &[]).status.code(),
+        Some(3),
+        "held open while unretired"
+    );
+    harness
+        .extra_config
+        .push_str("retired_instances = [\"unit-cron\"]\nretired_targets = [\"cron.service\"]\n");
+    write_status(&status, &gone(120));
+    let output = harness.evaluate_at(t + 123, &[]);
+    let report = harness.report();
+    let state = harness.state();
+    assert!(
+        state["conditions"]
+            .get(CRON)
+            .is_none_or(|c| c["active"] == false),
+        "{state}"
+    );
+    let resolves: Vec<String> = cron_calls(&harness)
+        .into_iter()
+        .filter(|call| call.contains("-resolve-"))
+        .collect();
+    assert!(!resolves.is_empty(), "{:?}", harness.calls());
+    let record = report["intents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["condition_id"] == CRON && i["route_role"] == "notice")
+        .unwrap()["notification_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sent: Value = serde_json::from_slice(&harness.submitted_intent(&record)).unwrap();
+    assert!(
+        sent["summary"]
+            .as_str()
+            .unwrap()
+            .contains("no longer evaluated; recovery not observed"),
+        "{sent}"
+    );
+    let nq = report["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["label"] == "nqd")
+        .unwrap()
+        .clone();
+    assert_eq!(nq["status"], "ok", "{nq}");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+fn saved_check_harness(outcome_file: &str) -> Harness {
+    let mut harness = Harness::new();
+    let result = harness.path("labeler.json");
+    fs::copy(Path::new(FIXTURES).join(outcome_file), &result).unwrap();
+    harness.raw(&format!(
+        "[[inputs.saved_checks]]\nreference = \"sqlite.freelist-labeler\"\npath = \"{}\"\nmax_age_seconds = 3600\n",
+        result.display()
+    ));
+    harness
+}
+
+/// A declared suspension holds the condition as it is: an open one stays open
+/// (no resolve is claimed), nothing triggers while suspended, the report and
+/// digest say so, and lifting it resumes normal evaluation.
+#[test]
+fn suspension_holds_an_open_condition_without_resolving_or_triggering() {
+    let mut harness = saved_check_harness("saved-check-result-failed.json");
+    let read_at = |h: &Harness| {
+        let v: Value = serde_json::from_slice(&fs::read(h.path("labeler.json")).unwrap()).unwrap();
+        at(v["detail"]["read_attempted_at"].as_str().unwrap())
+    };
+    let t = read_at(&harness);
+    for offset in [0, 300, 660] {
+        harness.evaluate(t + offset);
+    }
+    let id = "constellation:reference:nq:sqlite-health:sqlite.freelist-labeler";
+    assert_eq!(
+        harness.state()["conditions"][id]["active"],
+        true,
+        "open before the suspension"
+    );
+    let calls_before = harness.calls().len();
+    harness.raw("[[suspensions]]\nrule = \"sqlite-health\"\ntarget = \"sqlite.freelist-labeler\"\nowner = \"operator\"\nreason = \"Driftwatch paused; store frozen\"\nresume_when = \"Driftwatch resumes ingest\"\nsince = \"2026-10-14\"\n[digest]\nat_utc = \"00:00\"\n");
+    // Even with the check now passing, a suspended condition is not resolved.
+    fs::copy(
+        Path::new(FIXTURES).join("saved-check-result-passed.json"),
+        harness.path("labeler.json"),
+    )
+    .unwrap();
+    let first = harness.evaluate(t + 720);
+    let digest = first["digest"]["summary"].as_str().unwrap().to_owned();
+    for offset in [900, 1200] {
+        harness.evaluate(t + offset);
+    }
+    let report = harness.report();
+    let condition = report["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == id)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        condition["active"], true,
+        "suspended is not healthy: {condition}"
+    );
+    assert_eq!(condition["suspended"]["owner"], "operator");
+    assert_eq!(
+        harness
+            .calls()
+            .iter()
+            .filter(|c| c.contains("sqlite-health"))
+            .count(),
+        harness.calls()[..calls_before]
+            .iter()
+            .filter(|c| c.contains("sqlite-health"))
+            .count(),
+        "no intent while suspended: {:?}",
+        harness.calls()
+    );
+    assert!(
+        !digest.contains("1 active"),
+        "a suspended condition is not listed as active: {digest}"
+    );
+    assert!(
+        digest.contains("sqlite-health/sqlite.freelist-labeler (owner operator"),
+        "{digest}"
+    );
+    // Lifting the suspension resumes evaluation: the passing check now resolves it.
+    harness.extra_config = harness
+        .extra_config
+        .split("[[suspensions]]")
+        .next()
+        .unwrap()
+        .to_owned();
+    for offset in [1260, 1500] {
+        harness.evaluate(t + offset);
+    }
+    assert!(
+        harness.calls()[calls_before..]
+            .iter()
+            .any(|c| c.contains("sqlite-health") && c.contains("-resolve-")),
+        "{:?}",
+        harness.calls()
+    );
+}
+
+/// A suspension must name an owner, a reason, a resume condition and a rule that exists.
+#[test]
+fn suspension_without_owner_or_known_rule_is_refused() {
+    let mut harness = Harness::new();
+    harness.raw("[[suspensions]]\nrule = \"no-such-rule\"\nowner = \"o\"\nreason = \"r\"\nresume_when = \"w\"\nsince = \"2026-10-14\"\n");
+    assert_eq!(
+        harness
+            .command(&[
+                "check-config",
+                "--config",
+                harness.config_path().to_str().unwrap()
+            ])
+            .status
+            .code(),
+        Some(2)
+    );
+    let mut harness = Harness::new();
+    harness.raw("[[suspensions]]\nrule = \"sqlite-health\"\nowner = \"\"\nreason = \"r\"\nresume_when = \"w\"\nsince = \"2026-10-14\"\n");
+    assert_eq!(
+        harness
+            .command(&[
+                "check-config",
+                "--config",
+                harness.config_path().to_str().unwrap()
+            ])
+            .status
+            .code(),
+        Some(2)
+    );
+}
+
+/// A suspension is policy: adding one changes the attention policy digest, so
+/// the declared-versus-deployed check sees it; with none the digest is unchanged.
+#[test]
+fn suspension_changes_the_policy_digest() {
+    let digest = |h: &Harness| -> String {
+        let out = h.command(&[
+            "check-config",
+            "--config",
+            h.config_path().to_str().unwrap(),
+        ]);
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["attention_policy_digest"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let mut harness = Harness::new();
+    let plain = digest(&harness);
+    harness.raw("[[suspensions]]\nrule = \"sqlite-health\"\nowner = \"o\"\nreason = \"r\"\nresume_when = \"w\"\nsince = \"2026-10-14\"\n");
+    assert_ne!(digest(&harness), plain);
+}
+
+/// Every delivery outcome is appended to intents.jsonl, so the resolve of a
+/// condition the evaluator forgets in the same pass is still visible to
+/// consumers such as constellation-incidents.
+#[test]
+fn intent_log_keeps_the_resolve_of_a_forgotten_condition() {
+    let mut harness = Harness::new();
+    harness.host_posture("root");
+    for offset in [0, 300, 660] {
+        set(&harness, "root", ProjectedStateV1::Unknown, T0 + offset);
+        harness.evaluate(T0 + offset);
+    }
+    for offset in [720, 780, 900] {
+        set(&harness, "root", ProjectedStateV1::Healthy, T0 + offset);
+        harness.evaluate(T0 + offset);
+    }
+    assert!(
+        harness.state()["conditions"].get(UNKNOWN_ROOT).is_none(),
+        "forgotten once settled"
+    );
+    let log = fs::read_to_string(harness.path("state/intents.jsonl")).unwrap();
+    let lines: Vec<Value> = log
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let actions: Vec<(&str, &str)> = lines
+        .iter()
+        .filter(|l| l["condition_id"] == UNKNOWN_ROOT)
+        .map(|l| {
+            (
+                l["action"].as_str().unwrap(),
+                l["outcome"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert!(
+        actions.contains(&("trigger", "accepted")) && actions.contains(&("resolve", "accepted")),
+        "{actions:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|l| l["at"].is_string() && l["stable_event_id"].is_string())
+    );
+}
+
+// ---- metric alerts (vmalert as an input) ----
+
+const METRIC_ALERTS_VECTOR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../estate/fixtures/vmalert-rules-runtime-v1.json"
+);
+const SWAP: &str = "constellation:reference:host_posture:metric-alert-firing:host-swap-exhausted";
+
+/// The shared producer vector, retimed so the document was generated at `at`
+/// and every rule evaluated two seconds earlier, then edited.
+fn write_metric_alerts(harness: &Harness, at: i64, edit: impl Fn(&mut Value)) {
+    let vector: Value = serde_json::from_slice(&fs::read(METRIC_ALERTS_VECTOR).unwrap()).unwrap();
+    let mut doc = vector["document"].clone();
+    doc["generated_at"] = json!(rfc3339(at));
+    for rule in doc["rules"].as_array_mut().unwrap() {
+        rule["last_evaluation"] = json!(rfc3339(at - 2));
+    }
+    edit(&mut doc);
+    fs::write(
+        harness.path("metric-alerts.json"),
+        serde_json::to_vec(&doc).unwrap(),
+    )
+    .unwrap();
+}
+
+fn metric_rule<'a>(doc: &'a mut Value, name: &str) -> &'a mut Value {
+    doc["rules"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|r| r["name"] == name)
+        .unwrap()
+}
+
+/// The producer computes `firing_sites` over every instance; a test that
+/// edits instances by hand must keep that summary consistent.
+fn refresh_firing_sites(rule: &mut Value) {
+    let mut sites = serde_json::Map::new();
+    for i in rule["instances"].as_array().cloned().unwrap_or_default() {
+        if i["state"] == "firing" {
+            let site = i["labels"]["site"].as_str().unwrap_or("").to_owned();
+            let n = sites.get(&site).and_then(Value::as_u64).unwrap_or(0);
+            sites.insert(site, json!(n + 1));
+        }
+    }
+    rule["firing_sites"] = Value::Object(sites);
+}
+
+fn quiet(doc: &mut Value, name: &str) {
+    let rule = metric_rule(doc, name);
+    rule["state"] = json!("inactive");
+    rule["instances"] = json!([]);
+    rule["instance_count"] = json!(0);
+    refresh_firing_sites(rule);
+}
+
+fn metric_alerts_harness() -> Harness {
+    let mut harness = Harness::new();
+    let path = harness.path("metric-alerts.json");
+    harness.raw(&format!(
+        "[inputs.metric_alerts]\npath = \"{}\"\n",
+        path.display()
+    ));
+    harness
+}
+
+#[test]
+fn future_metric_evaluation_cannot_resolve_an_open_incident() {
+    const IO: &str =
+        "constellation:reference:host_posture:metric-alert-firing:host-io-pressure-high";
+    let harness = metric_alerts_harness();
+    let pass = |offset, firing: bool, skew| {
+        let at = T0 + offset;
+        write_metric_alerts(&harness, at, |doc| {
+            doc["rules"].as_array_mut().unwrap().retain(|r| {
+                matches!(
+                    r["name"].as_str(),
+                    Some("HostSwapExhausted" | "HostIoPressureHigh")
+                )
+            });
+            if !firing {
+                quiet(doc, "HostSwapExhausted");
+            }
+            metric_rule(doc, "HostSwapExhausted")["last_evaluation"] = json!(rfc3339(at + skew));
+        });
+        harness.evaluate(at)
+    };
+
+    pass(0, true, -2);
+    assert_eq!(
+        alert_intents(&pass(90, true, -2)),
+        [(SWAP.into(), "notice".into(), "trigger".into())]
+    );
+    let report = pass(150, false, 60);
+    assert_eq!(condition(&report, SWAP).unwrap()["observation"], "clear");
+    assert!(alert_intents(&report).is_empty());
+
+    let report = pass(270, false, 61);
+    let swap = condition(&report, SWAP).unwrap();
+    assert_eq!(swap["active"], true);
+    assert_eq!(swap["observation"], "unknown");
+    assert_eq!(condition(&report, IO).unwrap()["observation"], "clear");
+    let input = metric_input(&report);
+    assert_eq!(input["status"], "not_current");
+    assert_eq!(input["causes"], json!(["indeterminate"]));
+    assert_eq!(
+        input["error"],
+        "alert HostSwapExhausted: last evaluated 61 s after the document"
+    );
+    assert!(alert_intents(&report).is_empty());
+
+    assert_eq!(
+        alert_intents(&pass(330, false, -2)),
+        [(SWAP.into(), "notice".into(), "resolve".into())]
+    );
+}
+
+fn metric_input(report: &Value) -> Value {
+    report["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "metric_alerts")
+        .unwrap()
+        .clone()
+}
+
+fn causes(input: &Value) -> Vec<String> {
+    input["causes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn alert_intents(report: &Value) -> Vec<(String, String, String)> {
+    intents(report)
+        .into_iter()
+        .filter(|(id, _, _)| id.contains(":metric-alert-firing:"))
+        .collect()
+}
+
+fn condition<'a>(report: &'a Value, id: &str) -> Option<&'a Value> {
+    report["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == id)
+}
+
+/// A firing opted-in rule is a notice after the bound, carrying the alert's
+/// own summary; a rule without the label, a pending rule and an inactive rule
+/// are not; a rule whose query errors is unknown and faults the input; and
+/// the condition resolves once vmalert reports the rule inactive.
+#[test]
+fn metric_alert_firing_from_the_shared_vector() {
+    let harness = metric_alerts_harness();
+    write_metric_alerts(&harness, T0, |_| {});
+    let report = harness.evaluate(T0);
+    assert!(alert_intents(&report).is_empty(), "below the 60 s bound");
+    let input = metric_input(&report);
+    assert_eq!(input["status"], "not_current", "{input}");
+    assert_eq!(
+        causes(&input),
+        ["indeterminate"],
+        "HostIoPressureSevere health err"
+    );
+    assert!(
+        input["error"]
+            .as_str()
+            .unwrap()
+            .contains("alert HostIoPressureSevere: health \"err\": error when executing query"),
+        "{input}"
+    );
+    let ids: Vec<&str> = report["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .filter(|id| id.contains(":metric-alert-firing:"))
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "constellation:reference:host_posture:metric-alert-firing:host-io-pressure-high",
+            "constellation:reference:host_posture:metric-alert-firing:host-io-pressure-severe",
+            "constellation:reference:host_posture:metric-alert-firing:host-memory-pressure-high",
+            SWAP,
+        ],
+        "opted-in rules only: CrowDefinitionDrift and Watchdog carry no attention label"
+    );
+    let severe = condition(
+        &report,
+        "constellation:reference:host_posture:metric-alert-firing:host-io-pressure-severe",
+    )
+    .unwrap();
+    assert_eq!(severe["observation"], "unknown", "{severe}");
+    assert_eq!(
+        condition(
+            &report,
+            "constellation:reference:host_posture:metric-alert-firing:host-memory-pressure-high"
+        )
+        .unwrap()["observation"],
+        "clear",
+        "pending is vmalert's own hold, not firing"
+    );
+
+    write_metric_alerts(&harness, T0 + 90, |_| {});
+    let report = harness.evaluate(T0 + 90);
+    assert_eq!(
+        alert_intents(&report),
+        vec![(SWAP.to_owned(), "notice".to_owned(), "trigger".to_owned())]
+    );
+    let record = report["intents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["condition_id"] == SWAP)
+        .unwrap()["notification_id"]
+        .as_str()
+        .unwrap();
+    let sent: Value = serde_json::from_slice(&harness.submitted_intent(record)).unwrap();
+    let summary = sent["summary"].as_str().unwrap();
+    assert!(
+        summary.contains(
+            "Now: HostSwapExhausted firing on reference (127.0.0.1:19100): swap 5.369e+10% free on reference (127.0.0.1:19100) for 30 min. Incident: inc-"
+        ),
+        "{summary}"
+    );
+    assert_eq!(
+        sent["inspection_reference"],
+        "constellation-monitor:docs/ATTENTION.md#metric-alert-firing"
+    );
+
+    for offset in [150, 400] {
+        write_metric_alerts(&harness, T0 + offset, |doc| quiet(doc, "HostSwapExhausted"));
+        harness.evaluate(T0 + offset);
+    }
+    let state = harness.state();
+    assert!(
+        state["conditions"]
+            .get(SWAP)
+            .is_none_or(|c| c["active"] == false),
+        "{state}"
+    );
+}
+
+/// A stale document, or a rule vmalert stopped evaluating, is unknown: an
+/// open condition holds and nothing resolves, and the input says why.
+#[test]
+fn stale_metric_alerts_hold_the_open_condition() {
+    let harness = metric_alerts_harness();
+    write_metric_alerts(&harness, T0, |_| {});
+    write_metric_alerts(&harness, T0 + 90, |_| {});
+    harness.evaluate(T0);
+    assert_eq!(alert_intents(&harness.evaluate(T0 + 90)).len(), 1);
+    // The producer stops: the same document ages past max_age_seconds.
+    let report = harness.evaluate(T0 + 90 + 301);
+    assert!(alert_intents(&report).is_empty());
+    let input = metric_input(&report);
+    assert_eq!(input["status"], "not_current");
+    assert!(causes(&input).contains(&"stale".to_owned()), "{input}");
+    assert_eq!(condition(&report, SWAP).unwrap()["observation"], "unknown");
+    // Fresh document, but vmalert last evaluated the swap rule ten minutes ago
+    // and now calls it inactive: not recovery.
+    for offset in [500, 700] {
+        write_metric_alerts(&harness, T0 + offset, |doc| {
+            quiet(doc, "HostSwapExhausted");
+            metric_rule(doc, "HostSwapExhausted")["last_evaluation"] =
+                json!(rfc3339(T0 + offset - 600));
+        });
+        let report = harness.evaluate(T0 + offset);
+        assert!(alert_intents(&report).is_empty(), "{report}");
+        let input = metric_input(&report);
+        assert!(
+            causes(&input).contains(&"indeterminate".to_owned()),
+            "{input}"
+        );
+        assert_eq!(condition(&report, SWAP).unwrap()["observation"], "unknown");
+    }
+    assert_eq!(harness.state()["conditions"][SWAP]["active"], true);
+}
+
+/// When vmalert's effective policy is not the declared one, a firing alert is
+/// still an observation (it triggers), but a changed definition's silence is
+/// not recovery (nothing clears), and the input is not current.
+#[test]
+fn policy_drift_keeps_firing_present_but_never_clears() {
+    let harness = metric_alerts_harness();
+    let drift = |doc: &mut Value| {
+        doc["declared_policy_sha256"] =
+            json!("sha256:0000000000000000000000000000000000000000000000000000000000000000");
+        doc["policy_matches_declared"] = json!(false);
+    };
+    write_metric_alerts(&harness, T0, drift);
+    harness.evaluate(T0);
+    write_metric_alerts(&harness, T0 + 90, drift);
+    let report = harness.evaluate(T0 + 90);
+    assert_eq!(alert_intents(&report).len(), 1, "{report}");
+    let input = metric_input(&report);
+    assert_eq!(input["status"], "not_current");
+    assert!(
+        causes(&input).contains(&"unrecognised".to_owned()),
+        "{input}"
+    );
+    assert!(
+        input["error"]
+            .as_str()
+            .unwrap()
+            .contains("is not the declared")
+    );
+    for offset in [150, 400, 700] {
+        write_metric_alerts(&harness, T0 + offset, |doc| {
+            drift(doc);
+            quiet(doc, "HostSwapExhausted");
+        });
+        let report = harness.evaluate(T0 + offset);
+        assert!(alert_intents(&report).is_empty(), "{report}");
+        assert_eq!(condition(&report, SWAP).unwrap()["observation"], "unknown");
+    }
+    assert_eq!(harness.state()["conditions"][SWAP]["active"], true);
+    // Declared and effective agree again: the inactive rule now clears.
+    for offset in [800, 1000] {
+        write_metric_alerts(&harness, T0 + offset, |doc| quiet(doc, "HostSwapExhausted"));
+        harness.evaluate(T0 + offset);
+    }
+    let state = harness.state();
+    assert!(
+        state["conditions"]
+            .get(SWAP)
+            .is_none_or(|c| c["active"] == false),
+        "{state}"
+    );
+}
+
+/// A document with no opted-in rule is `empty`; a missing file is unreadable;
+/// neither claims anything about any alert.
+#[test]
+fn metric_alerts_without_opt_in_or_file_are_faults_not_clears() {
+    let harness = metric_alerts_harness();
+    write_metric_alerts(&harness, T0, |doc| {
+        for rule in doc["rules"].as_array_mut().unwrap() {
+            rule["labels"].as_object_mut().unwrap().remove("attention");
+        }
+    });
+    let report = harness.evaluate(T0);
+    let input = metric_input(&report);
+    assert_eq!(input["status"], "not_current");
+    assert_eq!(causes(&input), ["empty"], "{input}");
+    assert!(condition(&report, SWAP).is_none());
+    fs::remove_file(harness.path("metric-alerts.json")).unwrap();
+    let report = harness.evaluate(T0 + 60);
+    let input = metric_input(&report);
+    assert_eq!(input["status"], "unavailable");
+    assert_eq!(causes(&input), ["unreadable"], "{input}");
+}
+
+const SWAP_TESTBED: &str =
+    "constellation:reference:host_posture:metric-alert-firing:host-swap-exhausted.testbed";
+const SWAP_CROW: &str =
+    "constellation:reference:host_posture:metric-alert-firing:host-swap-exhausted.crow";
+
+/// The vector's HostSwapExhausted instance relabelled to `testbed`, plus a
+/// second firing instance on `crow` and a third on `elsewhere`.
+fn swap_on_three_sites(doc: &mut Value) {
+    let rule = metric_rule(doc, "HostSwapExhausted");
+    let instances = rule["instances"].as_array_mut().unwrap();
+    let mut crow = instances[0].clone();
+    let mut elsewhere = instances[0].clone();
+    instances[0]["labels"]["site"] = json!("testbed");
+    crow["labels"]["site"] = json!("crow");
+    crow["labels"]["instance"] = json!("10.0.0.2:19100");
+    crow["summary"] = json!("swap 1% free on crow (10.0.0.2:19100) for 30 min");
+    elsewhere["labels"]["site"] = json!("elsewhere");
+    instances.push(crow);
+    instances.push(elsewhere);
+    refresh_firing_sites(rule);
+    rule["instance_count"] = json!(3);
+}
+
+/// With `sites`, one vmalert serving several sites yields one condition per
+/// (rule, listed site): a rule firing on crow is not the rule firing on
+/// testbed, each clears on its own, and an instance of an unlisted site is
+/// counted but is no condition.
+#[test]
+fn metric_alerts_keyed_per_site() {
+    let mut harness = metric_alerts_harness();
+    harness.raw("sites = [\"testbed\", \"crow\"]\n");
+    write_metric_alerts(&harness, T0, swap_on_three_sites);
+    let report = harness.evaluate(T0);
+    let ids: Vec<&str> = report["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .filter(|id| id.contains(":metric-alert-firing:"))
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "constellation:reference:host_posture:metric-alert-firing:host-io-pressure-high.crow",
+            "constellation:reference:host_posture:metric-alert-firing:host-io-pressure-high.testbed",
+            "constellation:reference:host_posture:metric-alert-firing:host-io-pressure-severe.crow",
+            "constellation:reference:host_posture:metric-alert-firing:host-io-pressure-severe.testbed",
+            "constellation:reference:host_posture:metric-alert-firing:host-memory-pressure-high.crow",
+            "constellation:reference:host_posture:metric-alert-firing:host-memory-pressure-high.testbed",
+            SWAP_CROW,
+            SWAP_TESTBED,
+        ],
+        "one condition per listed site; none for elsewhere, none unkeyed"
+    );
+    assert!(condition(&report, SWAP).is_none());
+    let testbed = condition(&report, SWAP_TESTBED).unwrap();
+    let crow = condition(&report, SWAP_CROW).unwrap();
+    assert_eq!(testbed["observation"], "present", "{testbed}");
+    assert_eq!(crow["observation"], "present", "{crow}");
+    assert_eq!(
+        condition(
+            &report,
+            "constellation:reference:host_posture:metric-alert-firing:host-io-pressure-high.crow"
+        )
+        .unwrap()["observation"],
+        "clear"
+    );
+    // Each condition carries its own site's instances only; the unlisted
+    // site is counted and named once, on the first listed site.
+    for (row, site, host) in [
+        (testbed, "testbed", "127.0.0.1:19100"),
+        (crow, "crow", "10.0.0.2:19100"),
+    ] {
+        let reference = &row["reference"];
+        assert_eq!(reference["site"], site, "{reference}");
+        assert_eq!(reference["instances_other_sites"], 1, "{reference}");
+        let instances = reference["instances"].as_array().unwrap();
+        assert_eq!(instances.len(), 1, "{reference}");
+        assert_eq!(instances[0]["labels"]["site"], site);
+        assert_eq!(instances[0]["labels"]["instance"], host);
+    }
+    assert!(
+        testbed["note"]
+            .as_str()
+            .unwrap()
+            .contains("1 firing on unlisted sites (elsewhere)"),
+        "{testbed}"
+    );
+    assert!(
+        !crow["note"].as_str().unwrap().contains("elsewhere"),
+        "{crow}"
+    );
+
+    write_metric_alerts(&harness, T0 + 90, swap_on_three_sites);
+    let report = harness.evaluate(T0 + 90);
+    assert_eq!(
+        alert_intents(&report),
+        vec![
+            (
+                SWAP_CROW.to_owned(),
+                "notice".to_owned(),
+                "trigger".to_owned()
+            ),
+            (
+                SWAP_TESTBED.to_owned(),
+                "notice".to_owned(),
+                "trigger".to_owned()
+            ),
+        ]
+    );
+    let record = report["intents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["condition_id"] == SWAP_CROW)
+        .unwrap()["notification_id"]
+        .as_str()
+        .unwrap();
+    let sent: Value = serde_json::from_slice(&harness.submitted_intent(record)).unwrap();
+    let summary = sent["summary"].as_str().unwrap();
+    assert!(
+        summary.contains(
+            "Now: HostSwapExhausted firing on crow (10.0.0.2:19100): swap 1% free on crow (10.0.0.2:19100) for 30 min. Incident: inc-"
+        ),
+        "{summary}"
+    );
+    assert!(!summary.contains("testbed"), "{summary}");
+
+    // Only the testbed instance quiets: the rule still fires on crow.
+    let quiet_testbed = |doc: &mut Value| {
+        swap_on_three_sites(doc);
+        let rule = metric_rule(doc, "HostSwapExhausted");
+        rule["instances"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|i| i["labels"]["site"] != "testbed");
+        rule["instance_count"] = json!(2);
+        refresh_firing_sites(rule);
+    };
+    for offset in [150, 400] {
+        write_metric_alerts(&harness, T0 + offset, quiet_testbed);
+        let report = harness.evaluate(T0 + offset);
+        assert_eq!(
+            condition(&report, SWAP_TESTBED).unwrap()["observation"],
+            "clear"
+        );
+        assert_eq!(
+            condition(&report, SWAP_CROW).unwrap()["observation"],
+            "present"
+        );
+    }
+    let state = harness.state();
+    assert!(
+        state["conditions"]
+            .get(SWAP_TESTBED)
+            .is_none_or(|c| c["active"] == false),
+        "{state}"
+    );
+    assert_eq!(state["conditions"][SWAP_CROW]["active"], true, "{state}");
+}
+
+/// `sites` entries are bounded tokens, distinct and at most eight.
+#[test]
+fn metric_alert_sites_are_validated_by_check_config() {
+    let refused = |sites: &str, message: &str| {
+        let mut harness = metric_alerts_harness();
+        harness.raw(&format!("sites = {sites}\n"));
+        let config = harness.config_path();
+        let output = harness.command(&["check-config", "--config", config.to_str().unwrap()]);
+        assert_eq!(output.status.code(), Some(2), "{sites}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{sites}: {stderr}");
+    };
+    refused("[\"crow\", \"crow\"]", "lists \"crow\" twice");
+    refused("[\"Crow\"]", "inputs.metric_alerts.sites entry \"Crow\"");
+    refused("[\"-crow\"]", "inputs.metric_alerts.sites entry \"-crow\"");
+    refused("[]", "must list 1..=8 sites");
+    refused(
+        "[\"s1\", \"s2\", \"s3\", \"s4\", \"s5\", \"s6\", \"s7\", \"s8\", \"s9\"]",
+        "must list 1..=8 sites",
+    );
+    refused("[\"sha256-root\"]", "looks like a digest");
+
+    let mut harness = metric_alerts_harness();
+    harness.raw("sites = [\"reference\", \"crow\"]\n");
+    let config = harness.config_path();
+    let output = harness.command(&["check-config", "--config", config.to_str().unwrap()]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// An inactive rule whose query fetched no series is unknown, not clear, and
+/// faults nothing: the metric is missing or its window has no history yet.
+#[test]
+fn metric_alert_with_no_data_is_unknown_not_clear() {
+    let harness = metric_alerts_harness();
+    write_metric_alerts(&harness, T0, |doc| {
+        metric_rule(doc, "HostIoPressureHigh")["last_series_fetched"] = json!(0);
+    });
+    let report = harness.evaluate(T0);
+    let input = metric_input(&report);
+    assert_eq!(input["status"], "not_current", "{input}");
+    assert_eq!(
+        causes(&input),
+        ["indeterminate"],
+        "only the vector's erroring rule"
+    );
+    let c = condition(
+        &report,
+        "constellation:reference:host_posture:metric-alert-firing:host-io-pressure-high",
+    )
+    .unwrap();
+    assert_eq!(c["observation"], "unknown");
+    assert!(
+        c["note"]
+            .as_str()
+            .unwrap()
+            .contains("query fetched no series"),
+        "{c}"
+    );
+    // With data fetched and the rule inactive, the same condition is clear.
+    write_metric_alerts(&harness, T0 + 60, |doc| {
+        metric_rule(doc, "HostIoPressureHigh")["last_series_fetched"] = json!(2);
+    });
+    let report = harness.evaluate(T0 + 60);
+    assert_eq!(
+        condition(
+            &report,
+            "constellation:reference:host_posture:metric-alert-firing:host-io-pressure-high"
+        )
+        .unwrap()["observation"],
+        "clear"
+    );
+}
+
+/// Per-site presence comes from the producer's complete firing summary, so a
+/// site whose firing instance fell past the truncated detail is still present.
+#[test]
+fn per_site_presence_uses_the_complete_firing_summary() {
+    let mut harness = Harness::new();
+    let path = harness.path("metric-alerts.json");
+    harness.raw(&format!(
+        "[inputs.metric_alerts]\npath = \"{}\"\nsites = [\"testbed\", \"crow\"]\n",
+        path.display()
+    ));
+    write_metric_alerts(&harness, T0, |doc| {
+        let rule = metric_rule(doc, "HostSwapExhausted");
+        rule["instances"] = json!([]); // detail truncated away entirely
+        rule["instance_count"] = json!(40);
+        rule["firing_sites"] = json!({"crow": 1, "testbed": 39});
+    });
+    let report = harness.evaluate(T0);
+    for site in ["testbed", "crow"] {
+        let c = condition(
+            &report,
+            &format!("constellation:reference:host_posture:metric-alert-firing:host-swap-exhausted.{site}"),
+        )
+        .unwrap();
+        assert_eq!(c["observation"], "present", "{c}");
+    }
+}
+
+// ---- per-definition admission (2026-10-22 testbed drill) ----
+
+const OBSERVATION_RULE: &str = "ServiceMetricsObservationNeedsAttention";
+const REJECTED_INPUT: &str =
+    "constellation:reference:host_posture:evaluator-input-unavailable:metric_alerts.rejected";
+const UNTARGETABLE_INPUT: &str =
+    "constellation:reference:host_posture:evaluator-input-unavailable:metric_alerts.untargetable";
+
+/// The testbed drill's document: the vector's host-pressure rules keyed to
+/// site `testbed` (the erroring one healthy, so only admission is at stake),
+/// plus P3-like service rules, one of them with a name whose site-keyed
+/// target is 50 bytes.
+fn p3_with_an_overlong_rule(doc: &mut Value, swap_firing: bool) {
+    metric_rule(doc, "HostIoPressureSevere")["health"] = json!("ok");
+    metric_rule(doc, "HostIoPressureSevere")["last_error"] = json!("");
+    let template = metric_rule(doc, "HostSwapExhausted").clone();
+    {
+        let swap = metric_rule(doc, "HostSwapExhausted");
+        swap["instances"][0]["labels"]["site"] = json!("testbed");
+        refresh_firing_sites(swap);
+    }
+    if !swap_firing {
+        quiet(doc, "HostSwapExhausted");
+    }
+    for (name, firing) in [
+        (OBSERVATION_RULE, true),
+        ("ServiceLastSuccessNeedsAttention", false),
+    ] {
+        let mut rule = template.clone();
+        rule["name"] = json!(name);
+        rule["file"] = json!("service.rules.yml");
+        rule["group"] = json!("service");
+        rule["labels"] = json!({"area": "service", "attention": "true", "runbook": "service-obligations", "severity": "warn"});
+        rule["instances"][0]["labels"]["site"] = json!("testbed");
+        rule["instances"][0]["labels"]["alertname"] = json!(name);
+        rule["instances"][0]["summary"] = json!(format!("{name} on testbed"));
+        if !firing {
+            rule["state"] = json!("inactive");
+            rule["instances"] = json!([]);
+            rule["instance_count"] = json!(0);
+        }
+        refresh_firing_sites(&mut rule);
+        doc["rules"].as_array_mut().unwrap().push(rule);
+    }
+}
+
+/// One opted-in definition whose derived target overflows the 48-byte bound
+/// is rejected alone: it is named in the report as
+/// `metric_alerts.rule_rejected:<name>` and raises the input's `rejected`
+/// class (a notice after 300 s that names it), while the input stays `ok`
+/// and every other definition triggers and resolves as usual. The pass
+/// exits 3.
+#[test]
+fn an_overlong_metric_alert_is_rejected_alone() {
+    let mut harness = metric_alerts_harness();
+    harness.raw("sites = [\"testbed\"]\n");
+    let swap =
+        "constellation:reference:host_posture:metric-alert-firing:host-swap-exhausted.testbed";
+    write_metric_alerts(&harness, T0, |doc| p3_with_an_overlong_rule(doc, true));
+    let output = harness.evaluate_at(T0, &[]);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "a rejected definition is an input problem"
+    );
+    let report = harness.report();
+    let input = metric_input(&report);
+    assert_eq!(input["status"], "ok", "{input}");
+    assert_eq!(causes(&input), ["rejected"], "{input}");
+    let rejected = input["rejected_rules"].as_array().unwrap();
+    assert_eq!(rejected.len(), 1, "{input}");
+    assert_eq!(
+        rejected[0]["fault"],
+        "metric_alerts.rule_rejected:ServiceMetricsObservationNeedsAttention"
+    );
+    assert_eq!(
+        rejected[0]["target"],
+        "service-metrics-observation-needs-attention.testbed"
+    );
+    assert_eq!(rejected[0]["site"], "testbed");
+    assert!(
+        rejected[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("is 51 bytes"),
+        "{input}"
+    );
+    // The rejected definition is no condition; every other one is.
+    let ids: Vec<&str> = report["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .filter(|id| id.contains(":metric-alert-firing:"))
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "constellation:reference:host_posture:metric-alert-firing:host-io-pressure-high.testbed",
+            "constellation:reference:host_posture:metric-alert-firing:host-io-pressure-severe.testbed",
+            "constellation:reference:host_posture:metric-alert-firing:host-memory-pressure-high.testbed",
+            swap,
+            "constellation:reference:host_posture:metric-alert-firing:service-last-success-needs-attention.testbed",
+        ]
+    );
+    assert_eq!(condition(&report, swap).unwrap()["observation"], "present");
+    assert_eq!(
+        condition(
+            &report,
+            "constellation:reference:host_posture:metric-alert-firing:host-io-pressure-high.testbed"
+        )
+        .unwrap()["observation"],
+        "clear"
+    );
+    let rejected_condition = condition(&report, REJECTED_INPUT).unwrap();
+    assert_eq!(rejected_condition["observation"], "present");
+    assert!(
+        rejected_condition["note"].as_str().unwrap().starts_with(
+            "metric_alerts.rule_rejected:ServiceMetricsObservationNeedsAttention: derived target"
+        ),
+        "{rejected_condition}"
+    );
+    // Other fault classes are clear: the input is ok for every other rule.
+    assert_eq!(
+        condition(&report, UNTARGETABLE_INPUT).unwrap()["observation"],
+        "clear"
+    );
+
+    // The host-pressure rule triggers on its own bound.
+    write_metric_alerts(&harness, T0 + 90, |doc| p3_with_an_overlong_rule(doc, true));
+    let report = harness.evaluate(T0 + 90);
+    assert_eq!(
+        alert_intents(&report),
+        vec![(swap.to_owned(), "notice".to_owned(), "trigger".to_owned())]
+    );
+    // The rejection is noticed after 300 s, and the notice names the rule.
+    write_metric_alerts(&harness, T0 + 360, |doc| {
+        p3_with_an_overlong_rule(doc, true)
+    });
+    let report = harness.evaluate(T0 + 360);
+    assert_eq!(
+        intents(&report),
+        vec![(
+            REJECTED_INPUT.to_owned(),
+            "notice".to_owned(),
+            "trigger".to_owned()
+        )]
+    );
+    let record = report["intents"][0]["notification_id"].as_str().unwrap();
+    let sent: Value = serde_json::from_slice(&harness.submitted_intent(record)).unwrap();
+    let summary = sent["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("Now: rejected rules: ServiceMetricsObservationNeedsAttention (testbed); see report.json metric_alerts.rejected_rules. Incident: inc-"),
+        "{summary}"
+    );
+    // The host-pressure rule resolves on its own recovery while the
+    // rejection stays open.
+    for offset in [420, 560] {
+        write_metric_alerts(&harness, T0 + offset, |doc| {
+            p3_with_an_overlong_rule(doc, false);
+        });
+        harness.evaluate(T0 + offset);
+    }
+    let state = harness.state();
+    assert!(
+        state["conditions"]
+            .get(swap)
+            .is_none_or(|c| c["active"] == false),
+        "{state}"
+    );
+    assert_eq!(state["conditions"][REJECTED_INPUT]["active"], true);
+
+    // The rule file is fixed (the definition is gone): the rejection
+    // resolves after its confirmation window and passes exit 0.
+    let fixed = |doc: &mut Value| {
+        p3_with_an_overlong_rule(doc, false);
+        doc["rules"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|r| r["name"] != OBSERVATION_RULE);
+    };
+    write_metric_alerts(&harness, T0 + 600, fixed);
+    let report = harness.evaluate(T0 + 600);
+    assert!(causes(&metric_input(&report)).is_empty());
+    assert_eq!(
+        condition(&report, REJECTED_INPUT).unwrap()["observation"],
+        "clear"
+    );
+    write_metric_alerts(&harness, T0 + 730, fixed);
+    let output = harness.evaluate_at(T0 + 730, &[]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        intents(&harness.report()),
+        vec![(
+            REJECTED_INPUT.to_owned(),
+            "notice".to_owned(),
+            "resolve".to_owned()
+        )]
+    );
+}
+
+/// A rejected definition while vmalert's policy drifted from the declared one:
+/// the existing drift semantics hold (a firing alert still triggers, nothing
+/// clears), and the rejection is reported beside the drift.
+#[test]
+fn a_rejected_definition_under_policy_drift_keeps_drift_semantics() {
+    let mut harness = metric_alerts_harness();
+    harness.raw("sites = [\"testbed\"]\n");
+    let drifted = |doc: &mut Value, firing: bool| {
+        p3_with_an_overlong_rule(doc, firing);
+        doc["declared_policy_sha256"] =
+            json!("sha256:0000000000000000000000000000000000000000000000000000000000000000");
+        doc["policy_matches_declared"] = json!(false);
+    };
+    let swap =
+        "constellation:reference:host_posture:metric-alert-firing:host-swap-exhausted.testbed";
+    write_metric_alerts(&harness, T0, |doc| drifted(doc, true));
+    harness.evaluate(T0);
+    write_metric_alerts(&harness, T0 + 90, |doc| drifted(doc, true));
+    let report = harness.evaluate(T0 + 90);
+    assert_eq!(alert_intents(&report).len(), 1, "firing still triggers");
+    let input = metric_input(&report);
+    assert_eq!(input["status"], "not_current");
+    assert_eq!(causes(&input), ["unrecognised", "rejected"], "{input}");
+    for offset in [150, 400] {
+        write_metric_alerts(&harness, T0 + offset, |doc| drifted(doc, false));
+        let report = harness.evaluate(T0 + offset);
+        assert_eq!(condition(&report, swap).unwrap()["observation"], "unknown");
+    }
+    assert_eq!(harness.state()["conditions"][swap]["active"], true);
+}
+
+// ---- remediation-journal-critical (page before the journal ceiling) ----
+
+const JOURNAL_PAGE: &str =
+    "constellation:reference:service:remediation-journal-critical:remediation-consumer";
+const CONSUMER_NOTICE: &str =
+    "constellation:reference:service:service-not-doing-its-job:remediation-consumer";
+
+/// The estate document as the collector writes it for the remediation
+/// consumer with `sealed` sealed journal segments (its `--status` concerns:
+/// headroom ABSENT at 12, critical ABSENT at 15). `None` leaves the row out.
+fn write_journal_estate(
+    harness: &Harness,
+    at: i64,
+    sealed: Option<u64>,
+    critical_state: Option<&str>,
+) {
+    let mut services =
+        vec![json!({"name": "factsapi", "verdict": "OK", "reason": "running", "concerns": []})];
+    if let Some(sealed) = sealed {
+        let concern = |id: &str, bound: u64| {
+            let (state, reason) = if sealed < bound {
+                (
+                    "PRESENT",
+                    format!("{sealed} sealed segments present, below {bound}"),
+                )
+            } else {
+                (
+                    "ABSENT",
+                    format!(
+                        "{sealed} sealed segments present (threshold {bound}, refusal at 16); operator custody due"
+                    ),
+                )
+            };
+            json!({"id": id, "required": true, "state": state, "reason": reason,
+                   "observed_at": rfc3339(at - 5), "valid_for_seconds": 120})
+        };
+        let headroom = concern("remediation.journal.generations-headroom", 12);
+        let mut critical = concern("remediation.journal.generations-critical", 15);
+        if let Some(state) = critical_state {
+            critical["state"] = json!(state);
+        }
+        let failing: Vec<String> = [&headroom, &critical]
+            .iter()
+            .filter(|c| c["state"] != "PRESENT")
+            .map(|c| {
+                format!(
+                    "{} {}",
+                    c["id"].as_str().unwrap().split_once('.').unwrap().1,
+                    c["state"].as_str().unwrap()
+                )
+            })
+            .collect();
+        let (verdict, reason) = if failing.is_empty() {
+            (
+                "OK".to_owned(),
+                "running, 5 required concerns present".to_owned(),
+            )
+        } else {
+            ("DEGRADED".to_owned(), failing.join("; "))
+        };
+        services.push(
+            json!({"name": "remediation-consumer", "verdict": verdict, "reason": reason,
+            "since": rfc3339(T0), "concerns": [headroom, critical]}),
+        );
+    }
+    let doc = json!({"schema": "constellation.estate/v1", "site": "reference",
+        "generated_at": rfc3339(at), "services": services});
+    fs::write(
+        harness.path("estate.json"),
+        serde_json::to_vec(&doc).unwrap(),
+    )
+    .unwrap();
+}
+
+/// At 12 sealed segments only the existing notice goes out (the service is
+/// DEGRADED); the journal page stays clear.
+#[test]
+fn journal_headroom_at_12_is_only_the_service_notice() {
+    let harness = estate_harness();
+    for offset in (0..=720).step_by(60) {
+        write_journal_estate(&harness, T0 + offset, Some(12), None);
+        harness.evaluate(T0 + offset);
+    }
+    let report = harness.report();
+    assert_eq!(
+        condition(&report, JOURNAL_PAGE).unwrap()["observation"],
+        "clear"
+    );
+    let calls = harness.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(
+        calls[0].starts_with(
+            "submit operations reference-service-not-doing-its-job-remediation-consumer-trigger-"
+        ),
+        "{calls:?}"
+    );
+}
+
+/// At 15 sealed segments the page rule triggers after 600 s: a v2 page with
+/// `response_class: page` naming the segment count, and its notice copy; a
+/// missing row or a STALE or UNKNOWN concern holds it; recovery (custody
+/// back below 15) resolves it after the 120 s confirmation.
+#[test]
+fn journal_critical_at_15_pages_holds_on_unknown_and_resolves() {
+    let harness = estate_harness();
+    for offset in [0, 300, 600] {
+        write_journal_estate(&harness, T0 + offset, Some(15), None);
+        let report = harness.evaluate(T0 + offset);
+        assert!(
+            intents(&report).iter().all(|(id, _, _)| id != JOURNAL_PAGE),
+            "below the 600 s bound at +{offset}"
+        );
+    }
+    write_journal_estate(&harness, T0 + 660, Some(15), None);
+    let report = harness.evaluate(T0 + 660);
+    let page: Vec<_> = intents(&report)
+        .into_iter()
+        .filter(|(id, _, _)| id == JOURNAL_PAGE)
+        .collect();
+    assert_eq!(
+        page,
+        vec![
+            (
+                JOURNAL_PAGE.to_owned(),
+                "notice".to_owned(),
+                "trigger".to_owned()
+            ),
+            (
+                JOURNAL_PAGE.to_owned(),
+                "page".to_owned(),
+                "trigger".to_owned()
+            ),
+        ]
+    );
+    // The service notice fires on its own rule as before.
+    assert!(
+        intents(&report)
+            .iter()
+            .any(|(id, role, action)| id == CONSUMER_NOTICE
+                && role == "notice"
+                && action == "trigger")
+    );
+    let record = report["intents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["condition_id"] == JOURNAL_PAGE && i["route_role"] == "page")
+        .unwrap()["notification_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sent: Value = serde_json::from_slice(&harness.submitted_intent(&record)).unwrap();
+    assert_eq!(sent["schema"], "nq.notification_delivery_intent.v2");
+    assert_eq!(sent["response_class"], "page");
+    assert_eq!(sent["severity"], "critical");
+    assert_eq!(
+        sent["condition"],
+        json!({"site": "reference", "component": "service", "rule": "remediation-journal-critical", "target_class": "remediation-consumer"})
+    );
+    assert_eq!(
+        sent["inspection_reference"],
+        "constellation-monitor:docs/ATTENTION.md#remediation-journal-critical"
+    );
+    let summary = sent["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("Now: remediation-consumer: 15 sealed segments present (threshold 15, refusal at 16); operator custody due."),
+        "{summary}"
+    );
+    assert_eq!(sent["details"]["input"]["sealed_segments"], 15);
+
+    // Unknown holds: a missing row, a STALE and an UNKNOWN concern, and a
+    // stale document neither resolve nor re-trigger, for longer than the
+    // confirmation window.
+    let held: [(i64, Option<u64>, Option<&str>); 4] = [
+        (720, None, None),
+        (780, Some(12), Some("STALE")),
+        (900, Some(12), Some("UNKNOWN")),
+        (960, None, None),
+    ];
+    for (offset, sealed, state) in held {
+        write_journal_estate(&harness, T0 + offset, sealed, state);
+        let report = harness.evaluate(T0 + offset);
+        let row = condition(&report, JOURNAL_PAGE).unwrap();
+        assert_eq!(row["observation"], "unknown", "+{offset}: {row}");
+        assert!(
+            intents(&report).iter().all(|(id, _, _)| id != JOURNAL_PAGE),
+            "+{offset}"
+        );
+    }
+    write_journal_estate(&harness, T0 + 1000, Some(12), None);
+    let report = harness.evaluate(T0 + 1000 + 601);
+    assert_eq!(
+        condition(&report, JOURNAL_PAGE).unwrap()["observation"],
+        "unknown",
+        "a stale estate document is unknown"
+    );
+    assert_eq!(harness.state()["conditions"][JOURNAL_PAGE]["active"], true);
+
+    // Custody: back below 15. Clear for 120 s resolves both routes.
+    let start = T0 + 1700;
+    for offset in [0, 60] {
+        write_journal_estate(&harness, start + offset, Some(12), None);
+        let report = harness.evaluate(start + offset);
+        assert_eq!(
+            condition(&report, JOURNAL_PAGE).unwrap()["observation"],
+            "clear"
+        );
+        assert!(intents(&report).iter().all(|(id, _, _)| id != JOURNAL_PAGE));
+    }
+    write_journal_estate(&harness, start + 120, Some(12), None);
+    let report = harness.evaluate(start + 120);
+    let resolved: Vec<_> = intents(&report)
+        .into_iter()
+        .filter(|(id, _, _)| id == JOURNAL_PAGE)
+        .collect();
+    assert_eq!(
+        resolved,
+        vec![
+            (
+                JOURNAL_PAGE.to_owned(),
+                "notice".to_owned(),
+                "resolve".to_owned()
+            ),
+            (
+                JOURNAL_PAGE.to_owned(),
+                "page".to_owned(),
+                "resolve".to_owned()
+            ),
+        ]
+    );
+}
+
+/// Without a remediation-consumer row from the start, the rule is unknown
+/// and never triggers.
+#[test]
+fn journal_critical_without_a_consumer_row_is_unknown() {
+    let harness = estate_harness();
+    for offset in (0..=900).step_by(300) {
+        write_journal_estate(&harness, T0 + offset, None, None);
+        let report = harness.evaluate(T0 + offset);
+        let row = condition(&report, JOURNAL_PAGE).unwrap();
+        assert_eq!(row["observation"], "unknown", "{row}");
+        assert!(
+            row["note"]
+                .as_str()
+                .unwrap()
+                .contains("has no remediation-consumer row"),
+            "{row}"
+        );
+    }
+    assert!(harness.calls().is_empty());
+}
+
+/// Adds an opted-in, firing copy of the swap rule under `name` (site testbed).
+fn add_alert(doc: &mut Value, name: &str) {
+    let mut rule = metric_rule(doc, "HostSwapExhausted").clone();
+    rule["name"] = json!(name);
+    rule["instances"][0]["labels"]["site"] = json!("testbed");
+    rule["instances"][0]["labels"]["alertname"] = json!(name);
+    refresh_firing_sites(&mut rule);
+    doc["rules"].as_array_mut().unwrap().push(rule);
+}
+
+const SECOND_LONG: &str = "ServiceObservationCoverageNeedsAttentionNow";
+
+/// A second rejection joins the open `rejected` condition (no new notice),
+/// the notice text names every rejected rule before the byte detail so
+/// nothing is cut, fixing the first while the second remains resolves
+/// nothing, and the digest restates a rejected-only input.
+#[test]
+fn rejections_join_one_condition_and_name_every_rule() {
+    let mut harness = metric_alerts_harness();
+    harness.raw("sites = [\"testbed\"]\n[digest]\nat_utc = \"12:10\"\n");
+    let one = |doc: &mut Value| p3_with_an_overlong_rule(doc, false);
+    let two = |doc: &mut Value| {
+        add_alert(doc, SECOND_LONG);
+        p3_with_an_overlong_rule(doc, false);
+    };
+    write_metric_alerts(&harness, T0, one);
+    harness.evaluate(T0);
+    write_metric_alerts(&harness, T0 + 360, one);
+    assert_eq!(
+        intents(&harness.evaluate(T0 + 360)),
+        vec![(
+            REJECTED_INPUT.to_owned(),
+            "notice".to_owned(),
+            "trigger".to_owned()
+        )]
+    );
+    // The second rejection joins: no new intent, both listed.
+    write_metric_alerts(&harness, T0 + 420, two);
+    let report = harness.evaluate(T0 + 420);
+    assert!(intents(&report).is_empty(), "{report}");
+    let input = metric_input(&report);
+    assert_eq!(input["status"], "ok");
+    assert_eq!(input["rejected_rules"].as_array().unwrap().len(), 2);
+    let row = condition(&report, REJECTED_INPUT).unwrap();
+    assert_eq!(row["observation"], "present");
+    assert!(row["note"].as_str().unwrap().contains(SECOND_LONG), "{row}");
+    assert_eq!(
+        row["reference"]["reason"],
+        format!(
+            "rejected rules: {SECOND_LONG} (testbed), ServiceMetricsObservationNeedsAttention (testbed); see report.json metric_alerts.rejected_rules"
+        )
+    );
+    // The daily digest (due at 12:10) restates the rejected-only input.
+    write_metric_alerts(&harness, T0 + 600, two);
+    let report = harness.evaluate(T0 + 600);
+    let digest = report["digest"]["summary"].as_str().unwrap();
+    assert!(
+        digest.contains(&format!("Rejected definitions: metric_alerts (rejected rules: {SECOND_LONG} (testbed), ServiceMetricsObservationNeedsAttention (testbed)")),
+        "{digest}"
+    );
+    // The first is fixed, the second remains: nothing resolves.
+    let second_only = |doc: &mut Value| {
+        two(doc);
+        doc["rules"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|r| r["name"] != OBSERVATION_RULE);
+    };
+    for offset in [660, 900] {
+        write_metric_alerts(&harness, T0 + offset, second_only);
+        let report = harness.evaluate(T0 + offset);
+        assert!(intents(&report).is_empty(), "+{offset}: {report}");
+        assert_eq!(
+            condition(&report, REJECTED_INPUT).unwrap()["observation"],
+            "present"
+        );
+    }
+    assert_eq!(
+        harness.state()["conditions"][REJECTED_INPUT]["active"],
+        true
+    );
+}
+
+/// A notice for two rejections keeps both names and the incident reference
+/// inside the v1 summary bound.
+#[test]
+fn a_two_rejection_notice_keeps_both_names_and_the_incident() {
+    let mut harness = metric_alerts_harness();
+    harness.raw("sites = [\"testbed\"]\n");
+    let two = |doc: &mut Value| {
+        add_alert(doc, SECOND_LONG);
+        p3_with_an_overlong_rule(doc, false);
+    };
+    write_metric_alerts(&harness, T0, two);
+    harness.evaluate(T0);
+    write_metric_alerts(&harness, T0 + 360, two);
+    let report = harness.evaluate(T0 + 360);
+    let record = report["intents"][0]["notification_id"].as_str().unwrap();
+    let sent: Value = serde_json::from_slice(&harness.submitted_intent(record)).unwrap();
+    let summary = sent["summary"].as_str().unwrap();
+    assert!(summary.contains(OBSERVATION_RULE), "{summary}");
+    assert!(summary.contains(SECOND_LONG), "{summary}");
+    assert!(summary.contains(". Incident: inc-"), "{summary}");
+}
+
+/// A rule whose token another rule now shares is refused with it: neither
+/// takes over the target, and the open condition of the rule that was active
+/// is held (`unreported`), never resolved.
+#[test]
+fn a_shared_target_refuses_both_and_holds_the_open_condition() {
+    let mut harness = metric_alerts_harness();
+    harness.raw("sites = [\"testbed\"]\n");
+    let swap =
+        "constellation:reference:host_posture:metric-alert-firing:host-swap-exhausted.testbed";
+    let base = |doc: &mut Value| p3_with_an_overlong_rule(doc, true);
+    write_metric_alerts(&harness, T0, base);
+    harness.evaluate(T0);
+    write_metric_alerts(&harness, T0 + 90, base);
+    assert_eq!(alert_intents(&harness.evaluate(T0 + 90)).len(), 1);
+    // A new inactive rule whose token equals the active one's, sorted first.
+    let shared = |doc: &mut Value| {
+        p3_with_an_overlong_rule(doc, true);
+        add_alert(doc, "host-swap-exhausted");
+        let rule = metric_rule(doc, "host-swap-exhausted");
+        rule["state"] = json!("inactive");
+        rule["instances"] = json!([]);
+        refresh_firing_sites(rule);
+        doc["rules"].as_array_mut().unwrap().rotate_right(1);
+    };
+    for offset in [150, 400, 700] {
+        write_metric_alerts(&harness, T0 + offset, shared);
+        let report = harness.evaluate(T0 + offset);
+        assert!(alert_intents(&report).is_empty(), "+{offset}: {report}");
+        let row = condition(&report, swap).unwrap();
+        assert_eq!(row["observation"], "unknown", "{row}");
+        let input = metric_input(&report);
+        assert_eq!(input["status"], "not_current", "{input}");
+        assert!(causes(&input).contains(&"unreported".to_owned()), "{input}");
+        let rules: Vec<&str> = input["rejected_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["rule"].as_str().unwrap())
+            .filter(|r| r.contains("wap"))
+            .collect();
+        assert_eq!(
+            rules,
+            ["host-swap-exhausted", "HostSwapExhausted"],
+            "{input}"
+        );
+    }
+    assert_eq!(harness.state()["conditions"][swap]["active"], true);
+}
+
+/// One site's overflow refuses that site only; the rule is evaluated on the
+/// sites whose target fits.
+#[test]
+fn an_overflowing_site_keeps_the_rule_on_other_sites() {
+    let mut harness = metric_alerts_harness();
+    harness.raw("sites = [\"testbed\", \"reference\"]\n");
+    write_metric_alerts(&harness, T0, |doc| {
+        add_alert(doc, "HostMetricsAcquisitionNeedsAttention");
+    });
+    let report = harness.evaluate(T0);
+    assert_eq!(
+        condition(
+            &report,
+            "constellation:reference:host_posture:metric-alert-firing:host-metrics-acquisition-needs-attention.testbed"
+        )
+        .unwrap()["observation"],
+        "present"
+    );
+    let input = metric_input(&report);
+    let rejected = input["rejected_rules"].as_array().unwrap();
+    assert_eq!(rejected.len(), 1, "{input}");
+    assert_eq!(rejected[0]["site"], "reference");
+    assert!(
+        rejected[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("is 50 bytes")
+    );
+}
+
+#[test]
+fn metric_service_attribution_requires_matching_structured_evidence() {
+    let mut harness = metric_alerts_harness();
+    harness.raw("sites = [\"reference\", \"oom\"]\n");
+    let queue = "constellation:reference:service:metric-alert-firing:queue-oom.reference.queue.service.oom";
+    let worker = "constellation:reference:service:metric-alert-firing:worker-restarts.reference.worker.service.rst";
+    let host = "constellation:reference:host_posture:metric-alert-firing:host-oom-kill.reference";
+    let write = |at, mixed, conflicting_target| {
+        write_metric_alerts(&harness, at, |doc| {
+            let base = metric_rule(doc, "HostSwapExhausted").clone();
+            quiet(doc, "HostSwapExhausted");
+            let rules = doc["rules"].as_array_mut().unwrap();
+            if conflicting_target {
+                // On the site named "oom", this host alert has the same
+                // event prefix as the service alert even though the
+                // condition components differ.
+                let mut collision = base.clone();
+                collision["name"] = json!("QueueOom.reference.queue.service");
+                collision["instances"][0]["labels"]["site"] = json!("oom");
+                refresh_firing_sites(&mut collision);
+                rules.push(collision);
+            }
+            for (name, signal, unit, observed) in [
+                (
+                    "QueueOom",
+                    "oom_kill",
+                    "queue.service",
+                    if mixed {
+                        "worker.service"
+                    } else {
+                        "queue.service"
+                    },
+                ),
+                (
+                    "WorkerRestarts",
+                    "restart_loop",
+                    "worker.service",
+                    "worker.service",
+                ),
+                ("HostOomKill", "", "", ""),
+            ] {
+                let mut rule = base.clone();
+                rule["name"] = json!(name);
+                rule["labels"]["owner"] = json!("runtime");
+                rule["labels"]["attention_reason"] = json!("Investigate recurring termination");
+                if !unit.is_empty() {
+                    rule["labels"]["attention_unit"] = json!(unit);
+                    rule["labels"]["attention_site"] = json!("reference");
+                    rule["labels"]["attention_signal"] = json!(signal);
+                    rule["instances"][0]["labels"]["systemd_unit"] = json!(observed);
+                }
+                rule["instances"][0]["value"] = json!("7");
+                rules.push(rule);
+            }
+        });
+    };
+    write(T0, false, false);
+    harness.evaluate(T0);
+    write(T0 + 90, false, false);
+    let report = harness.evaluate(T0 + 90);
+    assert_eq!(alert_intents(&report).len(), 3);
+    for (id, unit, signal) in [
+        (queue, "queue.service", "oom_kill"),
+        (worker, "worker.service", "restart_loop"),
+    ] {
+        let reference = &condition(&report, id).unwrap()["reference"];
+        assert_eq!(reference["systemd_unit"], unit);
+        assert_eq!(reference["signal"], signal);
+        let record = report["intents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["condition_id"] == id)
+            .unwrap();
+        let sent: Value = serde_json::from_slice(
+            &harness.submitted_intent(record["notification_id"].as_str().unwrap()),
+        )
+        .unwrap();
+        assert!(sent["summary"].as_str().unwrap().contains(unit));
+    }
+    assert!(condition(&report, host).unwrap()["reference"]["systemd_unit"].is_null());
+    let input = metric_input(&report);
+    let inventory = input["identity"]["definitions"].as_array().unwrap();
+    let definition = inventory
+        .iter()
+        .find(|row| row["alert"] == "QueueOom")
+        .unwrap();
+    assert_eq!(definition["owner"], "runtime");
+    assert_eq!(definition["purpose"], "Investigate recurring termination");
+    for offset in [150, 210, 270] {
+        write(T0 + offset, true, false);
+        let report = harness.evaluate(T0 + offset);
+        let row = condition(&report, queue).unwrap();
+        assert_eq!(row["observation"], "unknown");
+        assert_eq!(row["active"], true);
+        assert!(row["reference"]["systemd_unit"].is_null());
+        assert_eq!(
+            condition(&report, worker).unwrap()["observation"],
+            "present"
+        );
+        assert!(alert_intents(&report).is_empty());
+    }
+    write(T0 + 330, false, true);
+    let report = harness.evaluate(T0 + 330);
+    let row = condition(&report, queue).unwrap();
+    assert_eq!(row["observation"], "unknown");
+    assert_eq!(row["active"], true);
+    let rejected = metric_input(&report)["rejected_rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["target"] == "queue-oom.reference.queue.service.oom")
+        .count();
+    assert_eq!(rejected, 2);
+}
+
+#[test]
+fn incomplete_scoped_metric_evidence_holds_an_open_episode_without_attribution() {
+    const QUEUE_OOM: &str =
+        "constellation:reference:service:metric-alert-firing:queue-oom.queue.service.oom";
+    let cases: [(_, fn(&mut Value)); 4] = [
+        ("missing unit", |doc| {
+            metric_rule(doc, "HostSwapExhausted")["instances"][0]["labels"]
+                .as_object_mut()
+                .unwrap()
+                .remove("systemd_unit");
+        }),
+        ("truncated instance detail", |doc| {
+            // The one firing instance is visible, but the second instance is omitted.
+            metric_rule(doc, "HostSwapExhausted")["instance_count"] = json!(2);
+        }),
+        ("mismatched policy digest", |doc| {
+            doc["declared_policy_sha256"] =
+                json!("sha256:0000000000000000000000000000000000000000000000000000000000000000");
+            doc["policy_matches_declared"] = json!(false);
+        }),
+        ("inactive without series coverage", |doc| {
+            quiet(doc, "HostSwapExhausted");
+            metric_rule(doc, "HostSwapExhausted")
+                .as_object_mut()
+                .unwrap()
+                .remove("last_series_fetched");
+        }),
+    ];
+
+    for (case, degrade) in cases {
+        let harness = metric_alerts_harness();
+        let pass = |offset, edit: fn(&mut Value)| {
+            write_metric_alerts(&harness, T0 + offset, |doc| {
+                metric_rule(doc, "HostSwapExhausted")["instances"][0]["labels"]["systemd_unit"] =
+                    json!("queue.service");
+                edit(doc);
+                let rule = metric_rule(doc, "HostSwapExhausted");
+                rule["name"] = json!("QueueOom");
+                rule["labels"]["attention_unit"] = json!("queue.service");
+                rule["labels"]["attention_site"] = json!("reference");
+                rule["labels"]["attention_signal"] = json!("oom_kill");
+            });
+            harness.evaluate(T0 + offset)
+        };
+        pass(0, |_| {});
+        let opened = pass(90, |_| {});
+        assert_eq!(
+            alert_intents(&opened),
+            [(QUEUE_OOM.into(), "notice".into(), "trigger".into())]
+        );
+        let opening = condition(&opened, QUEUE_OOM).unwrap();
+        assert_eq!(opening["active"], true, "{case}");
+        assert_eq!(opening["reference"]["systemd_unit"], "queue.service");
+
+        for offset in [150, 270] {
+            let report = pass(offset, degrade);
+            let row = condition(&report, QUEUE_OOM).unwrap();
+            assert_eq!(row["observation"], "unknown", "{case}: {row}");
+            assert_eq!(row["active"], true, "{case}: {row}");
+            assert!(row["transition"].is_null(), "{case}: {row}");
+            let reference = row["reference"].as_object().unwrap();
+            for field in ["site", "systemd_unit", "signal"] {
+                assert!(!reference.contains_key(field), "{case}: {row}");
+            }
+            assert!(alert_intents(&report).is_empty(), "{case}: {report}");
+        }
+    }
+}
+
+#[test]
+fn filtered_empty_unit_windows_hold_until_valid_quiet_evidence() {
+    const QUEUE_OOM: &str =
+        "constellation:reference:service:metric-alert-firing:queue-oom.queue.service.oom";
+    type WitnessEdit = fn(&mut Value, i64);
+    let harness = metric_alerts_harness();
+    let pass = |offset, firing: bool, edit: WitnessEdit| {
+        let at = T0 + offset;
+        write_metric_alerts(&harness, at, |doc| {
+            if !firing {
+                quiet(doc, "HostSwapExhausted");
+            }
+            let rule = metric_rule(doc, "HostSwapExhausted");
+            rule["name"] = json!("QueueOom");
+            rule["labels"]["attention_unit"] = json!("queue.service");
+            rule["labels"]["attention_site"] = json!("reference");
+            rule["labels"]["attention_signal"] = json!("oom_kill");
+            rule["last_samples"] = json!(usize::from(firing));
+            rule["last_series_fetched"] = json!(12);
+            if firing {
+                rule["instances"][0]["labels"]["systemd_unit"] = json!("queue.service");
+            }
+            let mut witness = json!({
+                "name": "QueueOomWindowValid",
+                "file": rule["file"],
+                "group": rule["group"],
+                "labels": {
+                    "attention": "false",
+                    "attention_window_for": "QueueOom",
+                    "attention_site": "reference",
+                    "attention_unit": "queue.service",
+                    "attention_signal": "oom_kill",
+                },
+                "duration_seconds": 0,
+                "keep_firing_for_seconds": 0,
+                "state": "firing",
+                "health": "ok",
+                "last_evaluation": rfc3339(at - 1),
+                "last_samples": 1,
+                "instance_count": 1,
+                "firing_sites": {"reference": 1},
+                "instances": [{
+                    "state": "firing",
+                    "value": "1",
+                    "labels": {"site": "reference", "systemd_unit": "queue.service"},
+                }],
+            });
+            edit(&mut witness, at);
+            if !witness.is_null() {
+                doc["rules"].as_array_mut().unwrap().push(witness);
+            }
+        });
+        harness.evaluate(at)
+    };
+    pass(0, true, |w, _| w["instances"][0]["value"] = json!("2"));
+    let opened = pass(90, true, |w, _| w["instances"][0]["value"] = json!("2"));
+    assert_eq!(
+        alert_intents(&opened),
+        [(QUEUE_OOM.into(), "notice".into(), "trigger".into())]
+    );
+
+    let cases: [(_, WitnessEdit); 11] = [
+        ("absent companion", |w, _| *w = Value::Null),
+        ("filtered-empty witness", |w, _| {
+            w["state"] = json!("inactive");
+            w["last_samples"] = json!(0);
+            w["instance_count"] = json!(0);
+            w["firing_sites"] = json!({});
+            w["instances"] = json!([]);
+        }),
+        ("older evaluation", |w, at| {
+            w["last_evaluation"] = json!(rfc3339(at - 3))
+        }),
+        ("stale evaluation", |w, at| {
+            w["last_evaluation"] = json!(rfc3339(at - 600))
+        }),
+        ("future evaluation", |w, at| {
+            w["last_evaluation"] = json!(rfc3339(at + 1))
+        }),
+        ("unhealthy witness", |w, _| w["health"] = json!("err")),
+        ("different site", |w, _| {
+            w["instances"][0]["labels"]["site"] = json!("crow")
+        }),
+        ("different unit", |w, _| {
+            w["instances"][0]["labels"]["systemd_unit"] = json!("other.service")
+        }),
+        ("incomplete instance detail", |w, _| {
+            w["instance_count"] = json!(2)
+        }),
+        ("different rule group", |w, _| w["group"] = json!("other")),
+        ("nonquiet witness", |w, _| {
+            w["instances"][0]["value"] = json!("2")
+        }),
+    ];
+    for (index, (case, edit)) in cases.into_iter().enumerate() {
+        let report = pass(150 + index as i64 * 120, false, edit);
+        let row = condition(&report, QUEUE_OOM).unwrap();
+        assert_eq!(row["observation"], "unknown", "{case}: {row}");
+        assert_eq!(row["active"], true, "{case}: {row}");
+        assert!(row["transition"].is_null(), "{case}: {row}");
+        assert!(alert_intents(&report).is_empty(), "{case}: {report}");
+    }
+    let report = pass(1530, false, |_, _| {});
+    let row = condition(&report, QUEUE_OOM).unwrap();
+    assert_eq!(row["observation"], "clear", "{row}");
+    assert_eq!(row["active"], true, "{row}");
+    assert!(alert_intents(&report).is_empty());
+    let resolved = pass(1650, false, |_, _| {});
+    assert_eq!(
+        alert_intents(&resolved),
+        [(QUEUE_OOM.into(), "notice".into(), "resolve".into())]
+    );
+}
+
+#[test]
+fn metric_pending_holds_the_episode_until_current_clear_is_confirmed() {
+    let harness = metric_alerts_harness();
+    for offset in [0, 90] {
+        write_metric_alerts(&harness, T0 + offset, |_| {});
+        harness.evaluate(T0 + offset);
+    }
+    for offset in [150, 210, 270, 330] {
+        write_metric_alerts(&harness, T0 + offset, |doc| {
+            let rule = metric_rule(doc, "HostSwapExhausted");
+            rule["state"] = json!("pending");
+            rule["instances"][0]["state"] = json!("pending");
+            refresh_firing_sites(rule);
+        });
+        let report = harness.evaluate(T0 + offset);
+        assert_eq!(condition(&report, SWAP).unwrap()["active"], true);
+        assert!(alert_intents(&report).is_empty());
+        assert_eq!(report["suppressed_notifications"]["count"], 1);
+        assert_eq!(
+            report["suppressed_notifications"]["entries"][0]["condition_id"],
+            SWAP
+        );
+        assert_eq!(
+            report["suppressed_notifications"]["entries"][0]["reason"],
+            "metric_pending_holds_episode"
+        );
+    }
+    write_metric_alerts(&harness, T0 + 390, |_| {});
+    assert!(alert_intents(&harness.evaluate(T0 + 390)).is_empty());
+    for offset in [450, 510, 570] {
+        write_metric_alerts(&harness, T0 + offset, |doc| quiet(doc, "HostSwapExhausted"));
+        let report = harness.evaluate(T0 + offset);
+        assert_eq!(alert_intents(&report).len(), usize::from(offset == 570));
+    }
+    for offset in [630, 720] {
+        write_metric_alerts(&harness, T0 + offset, |_| {});
+        let report = harness.evaluate(T0 + offset);
+        assert_eq!(alert_intents(&report).len(), usize::from(offset == 720));
+    }
+}
+
+#[test]
+fn ordinary_notice_retry_wait_is_attributable_and_does_not_hold_a_new_trigger() {
+    let harness = metric_alerts_harness();
+    let independent =
+        "constellation:reference:host_posture:metric-alert-firing:host-memory-pressure-high";
+    let write = |at, also_fire| {
+        write_metric_alerts(&harness, at, |doc| {
+            let base = metric_rule(doc, "HostSwapExhausted").clone();
+            if also_fire {
+                let second = metric_rule(doc, "HostMemoryPressureHigh");
+                second["state"] = json!("firing");
+                second["instances"] = base["instances"].clone();
+                second["instance_count"] = base["instance_count"].clone();
+                refresh_firing_sites(second);
+            }
+        });
+    };
+    write(T0, false);
+    harness.evaluate(T0);
+    harness.fake("command_error", "");
+    write(T0 + 90, false);
+    let first = harness.evaluate(T0 + 90);
+    let original = first["intents"][0]["stable_event_id"].clone();
+    assert_eq!(first["intents"][0]["outcome"], "command_error");
+    fs::remove_file(harness.path("fake/command_error")).unwrap();
+    write(T0 + 150, true);
+    harness.evaluate(T0 + 150);
+    write(T0 + 240, true);
+    let report = harness.evaluate(T0 + 240);
+    assert_eq!(
+        alert_intents(&report),
+        vec![(independent.into(), "notice".into(), "trigger".into())]
+    );
+    assert!(
+        report["unresolved_deliveries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["stable_event_id"] == original)
+    );
+    let suppression = &report["suppressed_notifications"];
+    assert_eq!(suppression["count"], 1);
+    assert_eq!(suppression["entries"][0]["stable_event_id"], original);
+    assert_eq!(
+        suppression["entries"][0]["reason"],
+        "ordinary_notice_retry_wait"
+    );
+    write(T0 + 390, true);
+    let report = harness.evaluate(T0 + 390);
+    let retry = report["intents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["stable_event_id"] == original)
+        .unwrap();
+    assert_eq!(retry["operation"], "submit_again");
+    assert_eq!(retry["outcome"], "accepted");
+    assert_eq!(report["suppressed_notifications"]["count"], 0);
+}
+
+#[test]
+fn ordinary_notice_retry_wait_does_not_delay_resolve_or_its_retry() {
+    let harness = metric_alerts_harness();
+    let pass = |offset, firing: bool| {
+        write_metric_alerts(&harness, T0 + offset, |doc| {
+            if !firing {
+                quiet(doc, "HostSwapExhausted");
+            }
+        });
+        harness.evaluate(T0 + offset)
+    };
+
+    pass(0, true);
+    harness.fake("command_error", "");
+    let failed_trigger = pass(90, true);
+    let trigger = &failed_trigger["intents"][0];
+    assert_eq!(trigger["condition_id"], SWAP);
+    assert_eq!(trigger["outcome"], "command_error");
+    assert!(trigger["notification_id"].is_null());
+    fs::remove_file(harness.path("fake/command_error")).unwrap();
+
+    let held = pass(150, false);
+    let suppression = &held["suppressed_notifications"]["entries"][0];
+    assert_eq!(suppression["reason"], "ordinary_notice_retry_wait");
+    assert_eq!(suppression["stable_event_id"], trigger["stable_event_id"]);
+    let resolved = pass(270, false);
+    assert_eq!(
+        alert_intents(&resolved),
+        [
+            (SWAP.into(), "notice".into(), "trigger".into()),
+            (SWAP.into(), "notice".into(), "resolve".into()),
+        ]
+    );
+    assert_eq!(resolved["intents"][0]["operation"], "submit_before_resolve");
+    assert_eq!(
+        resolved["intents"][0]["stable_event_id"],
+        trigger["stable_event_id"]
+    );
+    assert_eq!(resolved["intents"][0]["outcome"], "accepted");
+    assert_eq!(resolved["intents"][1]["operation"], "submit");
+    assert_eq!(resolved["intents"][1]["outcome"], "accepted");
+    assert_eq!(resolved["suppressed_notifications"]["count"], 0);
+
+    pass(330, true);
+    pass(420, true);
+    pass(480, false);
+    harness.fake("command_error", "");
+    let failed_resolve = pass(600, false);
+    assert_eq!(
+        alert_intents(&failed_resolve),
+        [(SWAP.into(), "notice".into(), "resolve".into())]
+    );
+    let resolve = &failed_resolve["intents"][0];
+    assert_eq!(resolve["outcome"], "command_error");
+    assert!(resolve["notification_id"].is_null());
+    fs::remove_file(harness.path("fake/command_error")).unwrap();
+
+    let retried = pass(660, false);
+    assert_eq!(
+        alert_intents(&retried),
+        [(SWAP.into(), "notice".into(), "resolve".into())]
+    );
+    let retry = &retried["intents"][0];
+    assert_eq!(retry["operation"], "submit_again");
+    assert_eq!(retry["stable_event_id"], resolve["stable_event_id"]);
+    assert_eq!(retry["outcome"], "accepted");
+    assert_eq!(retried["suppressed_notifications"]["count"], 0);
+}
+
+#[test]
+fn long_open_held_incident_leads_the_existing_digest_and_report() {
+    let mut harness = metric_alerts_harness();
+    harness.host_posture("root");
+    harness.raw("[digest]\nat_utc = \"12:10\"\n");
+    for offset in [0, 90] {
+        write_metric_alerts(&harness, T0 + offset, |_| {});
+        set(&harness, "root", ProjectedStateV1::Healthy, T0 + offset);
+        harness.evaluate(T0 + offset);
+    }
+    for offset in [86_440, 87_100] {
+        write_metric_alerts(&harness, T0 + offset, |doc| {
+            metric_rule(doc, "HostSwapExhausted")["health"] = json!("err");
+        });
+        set(&harness, "root", ProjectedStateV1::Unknown, T0 + offset);
+        let report = harness.evaluate(T0 + offset);
+        if offset == 87_100 {
+            let long = &report["persistent_incidents"][0];
+            assert_eq!(long["condition_id"], SWAP);
+            assert_eq!(long["open_seconds"], 87_010);
+            assert_eq!(long["observation"], "unknown");
+            assert!(long["incident_ref"].as_str().unwrap().starts_with("inc-"));
+            let summary = report["digest"]["summary"].as_str().unwrap();
+            assert!(
+                summary.contains(
+                    "LONG OPEN: metric-alert-firing/host-swap-exhausted for 1d 0h (held)"
+                ),
+                "{summary}"
+            );
+            assert!(
+                summary.find("LONG OPEN").unwrap()
+                    < summary.find("page host-posture-unknown").unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn persistent_incidents_follow_trigger_order_and_leave_report_and_digest_on_resolve() {
+    const MEMORY: &str =
+        "constellation:reference:host_posture:metric-alert-firing:host-memory-pressure-high";
+    let mut harness = metric_alerts_harness();
+    harness.raw("[digest]\nat_utc = \"12:10\"\n");
+    let pass = |offset, swap_firing: bool, memory_firing: bool| {
+        write_metric_alerts(&harness, T0 + offset, |doc| {
+            doc["rules"].as_array_mut().unwrap().retain(|rule| {
+                matches!(
+                    rule["name"].as_str(),
+                    Some("HostSwapExhausted" | "HostMemoryPressureHigh")
+                )
+            });
+            if !swap_firing {
+                quiet(doc, "HostSwapExhausted");
+            }
+            if memory_firing {
+                let rule = metric_rule(doc, "HostMemoryPressureHigh");
+                rule["state"] = json!("firing");
+                rule["instances"][0]["state"] = json!("firing");
+                refresh_firing_sites(rule);
+            }
+        });
+        harness.evaluate(T0 + offset)
+    };
+    pass(0, true, false);
+    pass(90, true, false);
+    pass(180, true, true);
+    pass(270, true, true);
+
+    let report = pass(86_400 + 600, true, true);
+    let rows = report["persistent_incidents"].as_array().unwrap();
+    let ordered: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            (
+                row["condition_id"].as_str().unwrap(),
+                row["opened_at"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        ordered,
+        [
+            (SWAP, "2026-10-02T12:01:30Z"),
+            (MEMORY, "2026-10-02T12:04:30Z"),
+        ]
+    );
+    let summary = report["digest"]["summary"].as_str().unwrap();
+    assert!(
+        summary.contains(concat!(
+            "LONG OPEN: metric-alert-firing/host-swap-exhausted for 1d 0h (present); ",
+            "metric-alert-firing/host-memory-pressure-high for 1d 0h (present)",
+        )),
+        "{summary}"
+    );
+
+    pass(172_800 + 480, false, true);
+    let recovered = pass(172_800 + 600, false, true);
+    assert_eq!(
+        alert_intents(&recovered),
+        [(SWAP.into(), "notice".into(), "resolve".into())]
+    );
+    let remaining = recovered["persistent_incidents"].as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["condition_id"], MEMORY);
+    assert_eq!(remaining[0]["opened_at"], "2026-10-02T12:04:30Z");
+    let summary = recovered["digest"]["summary"].as_str().unwrap();
+    assert!(
+        summary.contains(
+            "LONG OPEN: metric-alert-firing/host-memory-pressure-high for 2d 0h (present)"
+        ),
+        "{summary}"
+    );
+    assert!(!summary.contains("host-swap-exhausted"), "{summary}");
+}
+
+#[test]
+fn service_exit_separates_a_published_input_fault_from_delivery_and_fatal_errors() {
+    let mut harness = Harness::new();
+    harness.page_route = false;
+    harness.host_posture("root");
+    let output = harness.evaluate_at(T0, &["--service-exit"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = harness.report();
+    assert_eq!(report["exit_class"], "input_error");
+    assert_eq!(report["exit_code"], 3);
+    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["exit_class"], "input_error");
+    assert_eq!(summary["exit_code"], 3);
+
+    harness.fake("command_error", "");
+    let output = harness.evaluate_at(T0 + 360, &["--service-exit"]);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(harness.report()["exit_class"], "input_and_delivery_error");
+
+    let output = harness.evaluate_at(T0, &["--service-exit"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(harness.report()["exit_class"], "input_and_delivery_error");
+}
+
+#[test]
+fn service_exit_keeps_delivery_only_failure_nonzero() {
+    let mut harness = Harness::new();
+    harness.page_route = false;
+    harness.host_posture("root");
+    set(&harness, "root", ProjectedStateV1::Unknown, T0);
+    assert_eq!(harness.evaluate(T0)["exit_class"], "clean");
+
+    harness.fake("command_error", "");
+    set(&harness, "root", ProjectedStateV1::Unknown, T0 + 660);
+    let output = harness.evaluate_at(T0 + 660, &["--service-exit"]);
+    assert_eq!(output.status.code(), Some(3));
+    let report = harness.report();
+    assert_eq!(report["exit_class"], "delivery_error");
+    assert_eq!(
+        intents(&report),
+        [(UNKNOWN_ROOT.into(), "notice".into(), "trigger".into())]
+    );
+    assert_eq!(report["intents"][0]["outcome"], "command_error");
 }

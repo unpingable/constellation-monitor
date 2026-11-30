@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 
 use crate::condition::{ConditionKey, validate_token};
 use crate::config::{
-    Config, EffectiveRule, HostPostureInput, NightshiftInput, NqStatusInput, NqStatusSource,
-    SavedCheckInput,
+    Config, EffectiveRule, EstateInput, HostPostureInput, MetricAlertsInput, NightshiftInput,
+    NqStatusInput, NqStatusSource, SavedCheckInput,
 };
 use crate::util::{
     ChildEnvironment, excerpt, format_seconds, parse_rfc3339, read_bounded, rfc3339_seconds,
@@ -23,6 +23,7 @@ use crate::util::{
 
 const STATUS_EXPORT_LIMIT: usize = 16 * 1024 * 1024;
 const SAVED_CHECK_LIMIT: usize = 1024 * 1024;
+const INPUT_FUTURE_SKEW_SECONDS: i64 = 60;
 /// The host-posture projection these rules read, and its known generations.
 pub const HOST_POSTURE_PROJECTION: &str = "operator-filesystem-capacity";
 pub const HOST_POSTURE_GENERATIONS: &[&str] = &["filesystem-capacity-v1"];
@@ -42,6 +43,12 @@ pub const FILESYSTEM_PROFILE: &str = "nq.host_filesystem_capacity";
 pub const FILESYSTEM_VERSION: u64 = 1;
 pub const FILESYSTEM_CONDITION: &str = "filesystem_capacity_pressure";
 pub const HOST_MEMORY_CONDITION: &str = "memory_pressure_stall";
+/// NQ's I/O pressure watcher (NQ #28). Its detector's threshold is compiled
+/// into NQ (`/proc/pressure/io` `full avg60` at or above 25 %); the
+/// evaluator reads only `present` / `explicitly_absent`.
+pub const HOST_IO_PROFILE: &str = "nq.host_io";
+pub const HOST_IO_VERSION: u64 = 1;
+pub const HOST_IO_CONDITION: &str = "io_pressure_stall";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -97,6 +104,13 @@ pub struct InputReport {
     /// `evaluator-input-unavailable` condition, so a lasting fault of one
     /// class never masks a later fault of another.
     pub causes: Vec<&'static str>,
+    /// Definitions the input carries that admission refused, one entry per
+    /// definition (`{label}.rule_rejected:<name>` with the reason). A
+    /// rejected definition is never evaluated and never clears anything, but
+    /// it does not change `status`: every other definition of the input is
+    /// evaluated normally. The class `rejected` in `causes` says so.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rejected_rules: Vec<Value>,
 }
 
 /// Fault classes of an input, each keyed separately (`{label}.{cause}`).
@@ -108,9 +122,42 @@ pub const INPUT_CAUSES: &[&str] = &[
     "indeterminate",
     "unreported",
     "empty",
+    REJECTED_CAUSE,
 ];
 
+/// The fault class of a definition refused by per-definition admission.
+/// Only inputs of [`ADMISSION_KINDS`] carry it.
+pub const REJECTED_CAUSE: &str = "rejected";
+
+/// Input kinds whose definitions are admitted one by one.
+pub const ADMISSION_KINDS: &[&str] = &["metric_alerts"];
+
 impl InputReport {
+    /// Refuse one definition the input carries, or one site of it: it is
+    /// listed in `rejected_rules` with its fault
+    /// (`{label}.rule_rejected:<name>`), site, target and reason, and the
+    /// class `rejected` is raised. `status` is left alone,
+    /// so the input's other definitions stay current.
+    pub fn reject(&mut self, name: &str, site: Option<&str>, target: &str, reason: &str) {
+        let name = truncate(name, 128);
+        let fault = format!("{}.rule_rejected:{name}", self.label);
+        if !self.causes.contains(&REJECTED_CAUSE) {
+            self.causes.push(REJECTED_CAUSE);
+        }
+        let message = format!("{fault}: {reason}");
+        self.error = Some(match self.error.take() {
+            Some(error) if !error.is_empty() => format!("{error}; {message}"),
+            _ => message,
+        });
+        self.rejected_rules.push(json!({
+            "fault": fault,
+            "rule": name,
+            "site": site,
+            "target": target,
+            "reason": reason,
+        }));
+    }
+
     /// Record a fault: its class, the worse of the two statuses, and the
     /// message appended to `error`.
     pub fn fault(&mut self, cause: &'static str, status: InputStatus, message: &str) {
@@ -161,6 +208,7 @@ impl Context<'_> {
 }
 
 pub fn read_all(context: &Context<'_>) -> InputsRead {
+    let started = Instant::now();
     let mut read = InputsRead {
         reports: Vec::new(),
         observed: Vec::new(),
@@ -177,6 +225,12 @@ pub fn read_all(context: &Context<'_>) -> InputsRead {
     }
     for input in &context.config.inputs.saved_checks {
         saved_check(context, input, &mut read);
+    }
+    if let Some(input) = &context.config.inputs.estate {
+        estate(context, input, &mut read, started);
+    }
+    if let Some(input) = &context.config.inputs.metric_alerts {
+        metric_alerts(context, input, &mut read);
     }
     for report in &mut read.reports {
         if report.causes.is_empty() {
@@ -228,6 +282,7 @@ fn host_posture(context: &Context<'_>, input: &HostPostureInput, read: &mut Inpu
         Err(error) => {
             read.reports.push(InputReport {
                 causes: Vec::new(),
+                rejected_rules: Vec::new(),
                 label: input.label.clone(),
                 kind: "host_posture",
                 component: "host_posture",
@@ -247,6 +302,7 @@ fn host_posture(context: &Context<'_>, input: &HostPostureInput, read: &mut Inpu
         // feeds these rules.
         read.reports.push(InputReport {
             causes: Vec::new(),
+            rejected_rules: Vec::new(),
             label: input.label.clone(),
             kind: "host_posture",
             component: "host_posture",
@@ -287,6 +343,7 @@ fn host_posture(context: &Context<'_>, input: &HostPostureInput, read: &mut Inpu
         .all(|component| component.mode == ModeV1::Maintenance);
     read.reports.push(InputReport {
         causes: Vec::new(),
+        rejected_rules: Vec::new(),
         label: input.label.clone(),
         kind: "host_posture",
         component: "host_posture",
@@ -435,6 +492,9 @@ struct NqSnapshot {
     /// Newest collection (or evaluation) time per watcher instance: the
     /// liveness signal.
     collected: BTreeMap<String, i64>,
+    /// Status-export collection admission, independently of its liveness time.
+    /// Evaluation history has no instance outcome and leaves this empty.
+    admitted_collections: BTreeMap<String, bool>,
     /// Why the snapshot as a whole cannot be relied on (an incomplete page).
     incomplete: Option<String>,
 }
@@ -459,7 +519,8 @@ fn status_export(context: &Context<'_>, input: &NqStatusInput) -> Result<NqSnaps
         .get("components")
         .and_then(Value::as_array)
         .ok_or_else(|| "status export has no components".to_owned())?;
-    // Last collection commit per watcher instance: the only liveness signal.
+    // Last collection attempt per watcher instance: the liveness signal.
+    // A fresh attempt need not have admitted a report or produced an evaluation.
     let collected = components
         .iter()
         .filter(|component| component.get("kind").and_then(Value::as_str) == Some("instance"))
@@ -467,6 +528,25 @@ fn status_export(context: &Context<'_>, input: &NqStatusInput) -> Result<NqSnaps
             let id = component.get("id")?.as_str()?.to_owned();
             let at = rfc3339_seconds(component.get("observed_at")?.as_str()?).ok()?;
             Some((id, at))
+        })
+        .collect();
+    let admitted_collections = components
+        .iter()
+        .filter(|component| component.get("kind").and_then(Value::as_str) == Some("instance"))
+        .filter_map(|component| {
+            let id = component.get("id")?.as_str()?.to_owned();
+            // NQ owns these status projections. Partial and failed reports
+            // can be admitted too; their detector judgments remain NQ's.
+            let admitted = matches!(
+                (
+                    component.get("state").and_then(Value::as_str),
+                    component.get("code").and_then(Value::as_str),
+                ),
+                (Some("healthy"), Some("report_complete"))
+                    | (Some("degraded"), Some("report_partial"))
+                    | (Some("failed"), Some("report_failed"))
+            );
+            Some((id, admitted))
         })
         .collect();
     let evaluations = components
@@ -497,6 +577,7 @@ fn status_export(context: &Context<'_>, input: &NqStatusInput) -> Result<NqSnaps
         }),
         evaluations,
         collected,
+        admitted_collections,
         incomplete: None,
     })
 }
@@ -618,6 +699,7 @@ fn evaluation_history(context: &Context<'_>, input: &NqStatusInput) -> Result<Nq
         }),
         evaluations,
         collected,
+        admitted_collections: BTreeMap::new(),
         incomplete,
     })
 }
@@ -625,6 +707,7 @@ fn evaluation_history(context: &Context<'_>, input: &NqStatusInput) -> Result<Nq
 fn nq_status(context: &Context<'_>, input: &NqStatusInput, read: &mut InputsRead) {
     let mut report = InputReport {
         causes: Vec::new(),
+        rejected_rules: Vec::new(),
         label: input.label.clone(),
         kind: "nq_status",
         component: "nq",
@@ -697,7 +780,7 @@ fn nq_status(context: &Context<'_>, input: &NqStatusInput, read: &mut InputsRead
     let snapshot_age = completed - generated;
     let current = snapshot.incomplete.is_none()
         && snapshot_age <= input.max_age_seconds
-        && snapshot_age >= -60;
+        && snapshot_age >= -INPUT_FUTURE_SKEW_SECONDS;
     report.status = if current {
         InputStatus::Ok
     } else {
@@ -706,6 +789,7 @@ fn nq_status(context: &Context<'_>, input: &NqStatusInput, read: &mut InputsRead
     report.identity = snapshot.identity.clone();
     let mut units: BTreeMap<String, Lineage> = BTreeMap::new();
     let mut memory: Option<Lineage> = None;
+    let mut io: Option<Lineage> = None;
     let mut filesystems: BTreeMap<String, Lineage> = BTreeMap::new();
     // Evaluations this input consumes but cannot interpret. Any of them makes
     // the input not current: a rule fed by it must hold, never read the
@@ -730,21 +814,29 @@ fn nq_status(context: &Context<'_>, input: &NqStatusInput, read: &mut InputsRead
                 .unwrap_or_default()
                 .to_owned()
         };
+        let instance_id = text("/context/instance_id");
+        // Retained history does not re-enrol an explicitly retired watcher.
+        // Only an exact bounded identity can exclude the whole lineage;
+        // missing or malformed identities still take the ordinary checks.
+        if bounded_instance_id(&instance_id) && input.retired_instances.contains(&instance_id) {
+            continue;
+        }
         let profile = text("/profile/profile/id");
         let version = envelope
             .pointer("/profile/profile/version")
             .and_then(Value::as_u64);
         let condition = text("/result/condition");
-        let instance_id = text("/context/instance_id");
         let consumed = [
             SYSTEMD_UNIT_PROFILE,
             HOST_MEMORY_PROFILE,
+            HOST_IO_PROFILE,
             FILESYSTEM_PROFILE,
         ]
         .contains(&profile.as_str())
             || [
                 SYSTEMD_UNIT_CONDITION,
                 HOST_MEMORY_CONDITION,
+                HOST_IO_CONDITION,
                 FILESYSTEM_CONDITION,
             ]
             .contains(&condition.as_str());
@@ -758,10 +850,13 @@ fn nq_status(context: &Context<'_>, input: &NqStatusInput, read: &mut InputsRead
         let host_memory = profile == HOST_MEMORY_PROFILE
             && version == Some(HOST_MEMORY_VERSION)
             && condition == HOST_MEMORY_CONDITION;
+        let host_io = profile == HOST_IO_PROFILE
+            && version == Some(HOST_IO_VERSION)
+            && condition == HOST_IO_CONDITION;
         let filesystem = profile == FILESYSTEM_PROFILE
             && version == Some(FILESYSTEM_VERSION)
             && condition == FILESYSTEM_CONDITION;
-        if !systemd && !host_memory && !filesystem {
+        if !systemd && !host_memory && !host_io && !filesystem {
             unrecognised.push(format!(
                 "unrecognised profile {profile:?} version {} condition {condition:?} (instance {instance_id:?})",
                 version.map_or_else(|| "none".to_owned(), |version| version.to_string())
@@ -823,6 +918,10 @@ fn nq_status(context: &Context<'_>, input: &NqStatusInput, read: &mut InputsRead
             {
                 filesystems.insert(target, lineage);
             }
+        } else if host_io {
+            if io.as_ref().is_none_or(|existing| existing.order < order) {
+                io = Some(lineage);
+            }
         } else if memory
             .as_ref()
             .is_none_or(|existing| existing.order < order)
@@ -835,10 +934,24 @@ fn nq_status(context: &Context<'_>, input: &NqStatusInput, read: &mut InputsRead
             .get(&lineage.instance_id)
             .is_none_or(|at| generated - at > input.stale_after_seconds)
     };
+    let unadmitted_instance = |lineage: &Lineage| {
+        !history && snapshot.admitted_collections.get(&lineage.instance_id) != Some(&true)
+    };
+    let unadmitted: Vec<&str> = units
+        .values()
+        .chain(filesystems.values())
+        .chain(memory.as_ref())
+        .chain(io.as_ref())
+        .filter(|lineage| unadmitted_instance(lineage))
+        .map(|lineage| lineage.instance_id.as_str())
+        .collect::<std::collections::BTreeSet<&str>>()
+        .into_iter()
+        .collect();
     let stale: Vec<&str> = units
         .values()
         .chain(filesystems.values())
         .chain(memory.as_ref())
+        .chain(io.as_ref())
         .filter(|lineage| stale_instance(lineage))
         .map(|lineage| lineage.instance_id.as_str())
         .chain(
@@ -855,6 +968,7 @@ fn nq_status(context: &Context<'_>, input: &NqStatusInput, read: &mut InputsRead
         .chain(filesystems.iter())
         .map(|(unit, lineage)| (unit.as_str(), lineage))
         .chain(memory.as_ref().map(|lineage| ("host memory", lineage)))
+        .chain(io.as_ref().map(|lineage| ("host io", lineage)))
         .filter(|(_, lineage)| {
             current
                 && !stale_instance(lineage)
@@ -902,6 +1016,16 @@ fn nq_status(context: &Context<'_>, input: &NqStatusInput, read: &mut InputsRead
             ),
         );
     }
+    if !unadmitted.is_empty() {
+        report.fault(
+            "indeterminate",
+            InputStatus::NotCurrent,
+            &format!(
+                "watchers without an admitted collection outcome: {}",
+                truncate(&unadmitted.join(", "), ID_TEXT_MAX)
+            ),
+        );
+    }
     if !indeterminate.is_empty() {
         // Per-condition unknown on an otherwise current export: reported
         // so a lasting `cannot_evaluate` reaches the operator.
@@ -920,6 +1044,12 @@ fn nq_status(context: &Context<'_>, input: &NqStatusInput, read: &mut InputsRead
             return (
                 Observation::Unknown,
                 "watcher collection is not current".to_owned(),
+            );
+        }
+        if unadmitted_instance(lineage) {
+            return (
+                Observation::Unknown,
+                "latest collection did not establish an admitted report".to_owned(),
             );
         }
         match lineage.state.as_str() {
@@ -979,11 +1109,26 @@ fn nq_status(context: &Context<'_>, input: &NqStatusInput, read: &mut InputsRead
             note,
         );
     }
+    if let Some(lineage) = &io {
+        let (observation, note) = observe(lineage);
+        push(
+            context,
+            read,
+            "io-pressure",
+            "host_posture",
+            None,
+            &input.label,
+            observation,
+            &reference(lineage),
+            note,
+        );
+    }
 }
 
 fn nightshift(context: &Context<'_>, input: &NightshiftInput, read: &mut InputsRead) {
     let mut report = InputReport {
         causes: Vec::new(),
+        rejected_rules: Vec::new(),
         label: input.label.clone(),
         kind: "nightshift",
         component: "nightshift",
@@ -1086,6 +1231,7 @@ fn saved_check(context: &Context<'_>, input: &SavedCheckInput, read: &mut Inputs
     let label = input.reference.as_str();
     let mut report = InputReport {
         causes: Vec::new(),
+        rejected_rules: Vec::new(),
         label: label.to_owned(),
         kind: "saved_check",
         component: "nq",
@@ -1175,4 +1321,1156 @@ fn saved_check(context: &Context<'_>, input: &SavedCheckInput, read: &mut Inputs
         &identity,
         note,
     );
+}
+
+const ESTATE_LIMIT: usize = 4 * 1024 * 1024;
+pub const ESTATE_LABEL: &str = "estate";
+/// The estate service whose journal `remediation-journal-critical` watches.
+pub const REMEDIATION_SERVICE: &str = "remediation-consumer";
+/// Its `project.ops.status/v1` concern that is `ABSENT` at 15 sealed journal
+/// segments (the consumer refuses at 16).
+pub const JOURNAL_CRITICAL_CONCERN: &str = "remediation.journal.generations-critical";
+
+/// `constellation.estate/v1`: one verdict per service. DOWN and DEGRADED are
+/// present; OK and a declared PAUSED are clear; UNKNOWN changes nothing. A
+/// document outside the freshness window makes every service unknown.
+fn estate(context: &Context<'_>, input: &EstateInput, read: &mut InputsRead, started: Instant) {
+    let mut report = InputReport {
+        causes: Vec::new(),
+        rejected_rules: Vec::new(),
+        label: ESTATE_LABEL.to_owned(),
+        kind: "estate",
+        component: "estate",
+        source: input.path.display().to_string(),
+        status: InputStatus::Unavailable,
+        error: None,
+        identity: Value::Null,
+    };
+    let document = match load_json(context, None, Some(&input.path), ESTATE_LIMIT) {
+        Ok((_, value)) => value,
+        Err(error) => {
+            report.error = Some(error);
+            read.reports.push(report);
+            return;
+        }
+    };
+    // The collector may have published while earlier command inputs ran.
+    let elapsed = i64::try_from(started.elapsed().as_secs()).unwrap_or(i64::MAX);
+    let completed = context.now.saturating_add(elapsed);
+    if document.get("schema").and_then(Value::as_str) != Some("constellation.estate/v1") {
+        report.fault(
+            "unrecognised",
+            InputStatus::NotCurrent,
+            "not constellation.estate/v1",
+        );
+        read.reports.push(report);
+        return;
+    }
+    report.status = InputStatus::Ok;
+    if let Some(site) = document.get("site").and_then(Value::as_str)
+        && !site.is_empty()
+        && site != context.config.site
+    {
+        report.fault(
+            "unrecognised",
+            InputStatus::NotCurrent,
+            &format!(
+                "estate document site {:?} does not match configured site {:?}",
+                truncate(site, 64),
+                context.config.site
+            ),
+        );
+        read.reports.push(report);
+        return;
+    }
+    let age = document
+        .get("generated_at")
+        .and_then(Value::as_str)
+        .and_then(|at| rfc3339_seconds(at).ok())
+        .map(|at| completed.saturating_sub(at));
+    let services = document
+        .get("services")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let paused: Vec<Value> = services
+        .iter()
+        .filter(|s| s.get("verdict").and_then(Value::as_str) == Some("PAUSED"))
+        .map(|s| {
+            json!({
+                "name": s.get("name"),
+                "since": s.pointer("/declared/since"),
+                "reason": s.pointer("/declared/reason").and_then(Value::as_str).map(|r| truncate(r, 160)),
+            })
+        })
+        .collect();
+    report.identity = json!({
+        "generated_at": document.get("generated_at"),
+        "counts": document.get("counts"),
+        "paused": paused,
+    });
+    let stale = match age {
+        Some(age) if age < -INPUT_FUTURE_SKEW_SECONDS => Some(format!(
+            "estate document is {} s in the future",
+            age.unsigned_abs()
+        )),
+        Some(age) if age > input.max_age_seconds => Some(format!("estate document is {age} s old")),
+        Some(_) => None,
+        None => Some("estate document has no valid generated_at".to_owned()),
+    };
+    if let Some(note) = &stale {
+        report.fault("stale", InputStatus::NotCurrent, note);
+    }
+    if services.is_empty() {
+        report.fault(
+            "empty",
+            InputStatus::NotCurrent,
+            "estate document lists no services",
+        );
+    }
+    read.reports.push(report);
+    for service in &services {
+        let Some(name) = service.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let verdict = service
+            .get("verdict")
+            .and_then(Value::as_str)
+            .unwrap_or("UNKNOWN");
+        let reason = service
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let observation = match (stale.is_some(), verdict) {
+            (true, _) => Observation::Unknown,
+            (false, "DOWN" | "DEGRADED") => Observation::Present,
+            (false, "OK" | "PAUSED") => Observation::Clear,
+            _ => Observation::Unknown,
+        };
+        let reference = json!({
+            "service": name,
+            "verdict": verdict,
+            "since": service.get("since"),
+            "reason": truncate(reason, 200),
+            "generated_at": document.get("generated_at"),
+        });
+        push(
+            context,
+            read,
+            "service-not-doing-its-job",
+            "service",
+            Some(name),
+            ESTATE_LABEL,
+            observation,
+            &reference,
+            format!("{verdict}: {}", truncate(reason, 200)),
+        );
+    }
+    remediation_journal(
+        context,
+        read,
+        &services,
+        stale.as_deref(),
+        document.get("generated_at"),
+    );
+}
+
+/// `remediation-journal-critical`: the remediation consumer's own
+/// `generations-critical` concern, as the estate row carries it. `ABSENT` is
+/// present, `PRESENT` is clear; a missing row or concern, any other state
+/// (`STALE`, `UNKNOWN`, a missing required observation) and a stale document
+/// are unknown, which holds an open page and never resolves it.
+fn remediation_journal(
+    context: &Context<'_>,
+    read: &mut InputsRead,
+    services: &[Value],
+    stale: Option<&str>,
+    generated_at: Option<&Value>,
+) {
+    let row = services
+        .iter()
+        .find(|s| s.get("name").and_then(Value::as_str) == Some(REMEDIATION_SERVICE));
+    let concern = row
+        .and_then(|row| row.get("concerns"))
+        .and_then(Value::as_array)
+        .and_then(|concerns| {
+            concerns
+                .iter()
+                .find(|c| c.get("id").and_then(Value::as_str) == Some(JOURNAL_CRITICAL_CONCERN))
+        });
+    let state = concern.and_then(|c| c.get("state")).and_then(Value::as_str);
+    let reason = concern
+        .and_then(|c| c.get("reason"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let verdict = row
+        .and_then(|row| row.get("verdict"))
+        .and_then(Value::as_str);
+    let (observation, note) = match (stale, row, state) {
+        (Some(stale), _, _) => (Observation::Unknown, format!("unknown: {stale}")),
+        (None, None, _) => (
+            Observation::Unknown,
+            format!("unknown: the estate document has no {REMEDIATION_SERVICE} row"),
+        ),
+        (None, Some(_), None) => (
+            Observation::Unknown,
+            format!(
+                "unknown: {REMEDIATION_SERVICE} ({}) carries no {JOURNAL_CRITICAL_CONCERN}",
+                verdict.unwrap_or("no verdict")
+            ),
+        ),
+        (None, Some(_), Some("ABSENT")) => (
+            Observation::Present,
+            format!("{REMEDIATION_SERVICE}: {}", truncate(reason, 200)),
+        ),
+        (None, Some(_), Some("PRESENT")) => (
+            Observation::Clear,
+            format!("{REMEDIATION_SERVICE}: {}", truncate(reason, 200)),
+        ),
+        (None, Some(_), Some(other)) => (
+            Observation::Unknown,
+            format!(
+                "unknown: {JOURNAL_CRITICAL_CONCERN} is {other}: {}",
+                truncate(reason, 160)
+            ),
+        ),
+    };
+    // "15 sealed segments present (threshold 15, refusal at 16); ...".
+    let sealed = reason
+        .split_once(" sealed segments")
+        .and_then(|(count, _)| count.trim().parse::<u64>().ok());
+    let reference = json!({
+        "service": REMEDIATION_SERVICE,
+        "concern": JOURNAL_CRITICAL_CONCERN,
+        "state": state,
+        "verdict": verdict,
+        "sealed_segments": sealed,
+        "observed_at": concern.and_then(|c| c.get("observed_at")),
+        "reason": truncate(&note, 200),
+        "generated_at": generated_at,
+    });
+    push(
+        context,
+        read,
+        "remediation-journal-critical",
+        "service",
+        Some(REMEDIATION_SERVICE),
+        ESTATE_LABEL,
+        observation,
+        &reference,
+        note,
+    );
+}
+
+const METRIC_ALERTS_LIMIT: usize = 4 * 1024 * 1024;
+pub const METRIC_ALERTS_SCHEMA: &str = "constellation.metric_alerts/v1";
+/// The rule label that opts a vmalert alerting rule into evaluation.
+pub const METRIC_ALERTS_OPT_IN_LABEL: &str = "attention";
+const METRIC_ALERTS_INSTANCES_IN_NOTE: usize = 4;
+
+/// A vmalert alert name as a condition target: `HostSwapExhausted` is
+/// `host-swap-exhausted`. Anything outside `[a-z0-9._-]` becomes `-`.
+fn metric_alert_target(name: &str) -> String {
+    let mut target = String::with_capacity(name.len() + 4);
+    let mut previous_lower = false;
+    for ch in name.chars() {
+        if ch.is_ascii_uppercase() {
+            if previous_lower {
+                target.push('-');
+            }
+            target.push(ch.to_ascii_lowercase());
+            previous_lower = false;
+        } else if ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '.' | '_' | '-') {
+            target.push(ch);
+            previous_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        } else {
+            target.push('-');
+            previous_lower = false;
+        }
+    }
+    if target.len() > 48 {
+        target.truncate(48);
+    }
+    target
+}
+
+/// The condition target of one alert, keyed by `site` when the input lists
+/// sites: `<alert-token>.<site>`. The combined token must still fit the
+/// 48-byte target bound; it is never truncated, since a cut site would be a
+/// different site.
+fn metric_alert_site_target(target: &str, site: Option<&str>) -> Result<String, String> {
+    let keyed = match site {
+        Some(site) => format!("{target}.{site}"),
+        None => target.to_owned(),
+    };
+    validate_token("target_class", &keyed, 48)?;
+    Ok(keyed)
+}
+
+/// The longest condition target NQ admits.
+pub const TARGET_MAX: usize = 48;
+
+/// One site's condition target of an admitted alert definition.
+pub type KeyedTarget<'s> = (Option<&'s str>, String);
+
+/// A derived condition target admission refused, for one site (or for the
+/// definition as a whole when `site` is `None` and no site could be keyed).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Rejection<'s> {
+    pub site: Option<&'s str>,
+    pub target: String,
+    pub reason: String,
+}
+
+/// The admission of one opted-in alert definition: the targets of the sites
+/// it may be evaluated for, and the refusals.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Admission<'s> {
+    /// The alert-name token (cut at 48 bytes).
+    pub target: String,
+    pub keyed: Vec<KeyedTarget<'s>>,
+    pub rejected: Vec<Rejection<'s>>,
+}
+
+/// Admission of one opted-in alert definition, before anything is evaluated:
+/// its condition target (`<alert-token>`, or `<alert-token>.<site>` for each
+/// listed site) must be a bounded condition token. A token that is not one
+/// refuses the definition everywhere; a site-keyed target that is not one
+/// refuses that (definition, site) only, and the definition is still
+/// evaluated on the sites whose target fits. Refusals name the offending
+/// target and the byte count. `metric-alerts-collect.py --check-targets`
+/// applies the same derivation to a declared policy.
+#[must_use]
+pub fn admit_metric_alert<'s>(name: &str, sites: &[Option<&'s str>]) -> Admission<'s> {
+    let target = metric_alert_target(name);
+    let mut admission = Admission {
+        target: target.clone(),
+        keyed: Vec::with_capacity(sites.len()),
+        rejected: Vec::new(),
+    };
+    if let Err(error) = validate_token("target_class", &target, TARGET_MAX) {
+        admission.rejected.push(Rejection {
+            site: None,
+            target,
+            reason: format!("derived target is not a condition token: {error}"),
+        });
+        return admission;
+    }
+    for site in sites {
+        match metric_alert_site_target(&target, *site) {
+            Ok(keyed_target) => admission.keyed.push((*site, keyed_target)),
+            Err(error) => {
+                let name = site.unwrap_or_default();
+                let full = format!("{target}.{name}");
+                let reason = if full.len() > TARGET_MAX {
+                    format!(
+                        "derived target {full:?} is {} bytes ({}-byte alert token, \".\", {}-byte site {name:?}); the condition target bound is {TARGET_MAX} bytes",
+                        full.len(),
+                        target.len(),
+                        name.len()
+                    )
+                } else {
+                    format!("derived target is not a condition token: {error}")
+                };
+                admission.rejected.push(Rejection {
+                    site: *site,
+                    target: full,
+                    reason,
+                });
+            }
+        }
+    }
+    admission
+}
+
+/// The `site` label of an alert instance.
+fn instance_site(instance: &Value) -> Option<&str> {
+    instance.pointer("/labels/site").and_then(Value::as_str)
+}
+
+struct UnitAlert<'a> {
+    unit: &'a str,
+    site: &'a str,
+    signal: &'a str,
+    signal_key: &'static str,
+}
+
+fn unit_alert(rule: &Value) -> Result<Option<UnitAlert<'_>>, &'static str> {
+    let labels = &rule["labels"];
+    if ["attention_unit", "attention_site", "attention_signal"]
+        .iter()
+        .all(|label| labels.get(label).is_none())
+    {
+        return Ok(None);
+    }
+    let unit = labels["attention_unit"].as_str().unwrap_or_default();
+    let site = labels["attention_site"].as_str().unwrap_or_default();
+    let signal = labels["attention_signal"].as_str().unwrap_or_default();
+    let signal_key = match signal {
+        "oom_kill" => "oom",
+        "restart_loop" => "rst",
+        _ => return Err("attention_signal must be oom_kill or restart_loop"),
+    };
+    if !unit.ends_with(".service") || validate_token("attention_unit", unit, TARGET_MAX).is_err() {
+        return Err("attention_unit must be a bounded systemd service unit token");
+    }
+    if validate_token("attention_site", site, 64).is_err() {
+        return Err("attention_site must name one bounded site");
+    }
+    Ok(Some(UnitAlert {
+        unit,
+        site,
+        signal,
+        signal_key,
+    }))
+}
+
+/// A companion reports 1 for a valid quiet window and 2 for a valid positive
+/// window. The companion runs after its alert in the same vmalert group.
+fn quiet_unit_window<'a>(
+    rules: &'a [Value],
+    alert: &Value,
+    scope: &UnitAlert<'_>,
+    generated_at: Option<i64>,
+    now: i64,
+    max_age: i64,
+) -> Option<&'a Value> {
+    let name = alert["name"].as_str()?;
+    let file = alert["file"].as_str()?;
+    let group = alert["group"].as_str()?;
+    let mut matches = rules.iter().filter(|rule| {
+        rule["file"] == file
+            && rule["group"] == group
+            && rule["labels"]["attention_window_for"] == name
+    });
+    let witness = matches.next()?;
+    let labels = &witness["labels"];
+    if matches.next().is_some()
+        || labels["attention"] != "false"
+        || labels["attention_site"] != scope.site
+        || labels["attention_unit"] != scope.unit
+        || labels["attention_signal"] != scope.signal
+        || witness["health"] != "ok"
+        || witness["state"] != "firing"
+        || witness["duration_seconds"].as_u64() != Some(0)
+        || witness["keep_firing_for_seconds"].as_u64() != Some(0)
+        || witness["last_samples"].as_u64() != Some(1)
+        || witness["instance_count"].as_u64() != Some(1)
+        || alert["last_samples"].as_u64() != Some(0)
+    {
+        return None;
+    }
+    let alert_evaluated = parse_rfc3339(alert["last_evaluation"].as_str()?).ok()?;
+    let evaluated = parse_rfc3339(witness["last_evaluation"].as_str()?).ok()?;
+    let seconds = evaluated.unix_timestamp();
+    if alert_evaluated > evaluated
+        || seconds > generated_at?
+        || !(0..=max_age).contains(&(now - seconds))
+    {
+        return None;
+    }
+    let sites = witness["firing_sites"].as_object()?;
+    let [instance] = witness["instances"].as_array()?.as_slice() else {
+        return None;
+    };
+    (sites.len() == 1
+        && sites.get(scope.site).and_then(Value::as_u64) == Some(1)
+        && instance["state"] == "firing"
+        && instance["value"] == "1"
+        && instance_site(instance) == Some(scope.site)
+        && instance["labels"]["systemd_unit"] == scope.unit)
+        .then_some(witness)
+}
+
+fn metric_definition(rule: &Value) -> Value {
+    let bounded = |value: &Value| value.as_str().map(|s| truncate(s, 200));
+    json!({
+        "alert": bounded(&rule["name"]),
+        "file": bounded(&rule["file"]),
+        "group": bounded(&rule["group"]),
+        "owner": bounded(&rule["labels"]["owner"]),
+        "purpose": bounded(&rule["labels"]["attention_reason"]),
+        "runbook": bounded(&rule["labels"]["runbook"]),
+        "declared_unit": bounded(&rule["labels"]["attention_unit"]),
+        "declared_site": bounded(&rule["labels"]["attention_site"]),
+        "declared_signal": bounded(&rule["labels"]["attention_signal"]),
+    })
+}
+
+/// `constellation.metric_alerts/v1`: vmalert's loaded alerting rules with
+/// their state. A rule labelled `attention = "true"` is one condition,
+/// `host_posture:metric-alert-firing:<alert-name>`: `firing` is present;
+/// `inactive` is clear when coverage is established and `pending` bars
+/// recovery of an open episode. A unit-scoped clear also needs its exact
+/// window companion to attest to a current quiet window.
+/// A rule whose health is not `ok`, whose
+/// last evaluation is older than `max_evaluation_age_seconds`, or whose
+/// document is stale is unknown. A firing alert is still present when the
+/// effective policy differs from the declared one, but nothing is clear
+/// then: a changed definition's silence is not recovery.
+///
+/// With `sites`, each opted-in rule is one condition per listed site,
+/// `<alert-name>.<site>`, present when a firing instance carries that `site`
+/// label and clear when the rule is evaluable and none does; the note and
+/// reference carry that site's instances only. Firing instances of unlisted
+/// or unlabelled sites are counted (`instances_other_sites`) and named in the
+/// first listed site's note, but are no condition.
+fn metric_alerts(context: &Context<'_>, input: &MetricAlertsInput, read: &mut InputsRead) {
+    let mut report = InputReport {
+        causes: Vec::new(),
+        rejected_rules: Vec::new(),
+        label: input.label.clone(),
+        kind: "metric_alerts",
+        component: "host_posture",
+        source: input.path.display().to_string(),
+        status: InputStatus::Unavailable,
+        error: None,
+        identity: Value::Null,
+    };
+    let document = match load_json(context, None, Some(&input.path), METRIC_ALERTS_LIMIT) {
+        Ok((_, value)) => value,
+        Err(error) => {
+            report.error = Some(error);
+            read.reports.push(report);
+            return;
+        }
+    };
+    if document.get("schema").and_then(Value::as_str) != Some(METRIC_ALERTS_SCHEMA) {
+        report.fault(
+            "unrecognised",
+            InputStatus::NotCurrent,
+            &format!("not {METRIC_ALERTS_SCHEMA}"),
+        );
+        read.reports.push(report);
+        return;
+    }
+    let generated = document
+        .get("generated_at")
+        .and_then(Value::as_str)
+        .map(rfc3339_seconds);
+    let rules = document
+        .get("rules")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let opted: Vec<&Value> = rules
+        .iter()
+        .filter(|rule| {
+            rule.pointer(&format!("/labels/{METRIC_ALERTS_OPT_IN_LABEL}"))
+                .and_then(Value::as_str)
+                == Some("true")
+        })
+        .collect();
+    let effective = document.get("policy_sha256").and_then(Value::as_str);
+    let declared = document
+        .get("declared_policy_sha256")
+        .and_then(Value::as_str);
+    report.identity = json!({
+        "generated_at": document.get("generated_at"),
+        "site": document.get("site"),
+        "policy_sha256": effective,
+        "declared_policy_sha256": declared,
+        "counts": document.get("counts"),
+        "attention_rules": opted.iter().filter_map(|r| r.get("name")).collect::<Vec<_>>(),
+        "definitions": opted.iter().map(|rule| metric_definition(rule)).collect::<Vec<_>>(),
+    });
+    report.status = InputStatus::Ok;
+    let (generated_at, stale) = match generated {
+        Some(Ok(at)) if context.now - at <= input.max_age_seconds => (Some(at), None),
+        Some(Ok(at)) => (
+            Some(at),
+            Some(format!(
+                "metric alerts document is {} s old",
+                context.now - at
+            )),
+        ),
+        _ => (
+            None,
+            Some("metric alerts document has no valid generated_at".to_owned()),
+        ),
+    };
+    if let Some(note) = &stale {
+        report.fault("stale", InputStatus::NotCurrent, note);
+    }
+    let drift = match (effective, declared) {
+        (Some(effective), Some(declared)) if effective != declared => Some(format!(
+            "effective vmalert policy {} is not the declared {}",
+            truncate(effective, 19),
+            truncate(declared, 19)
+        )),
+        (None, _) => Some("document carries no policy_sha256".to_owned()),
+        _ => None,
+    };
+    if let Some(note) = &drift {
+        report.fault("unrecognised", InputStatus::NotCurrent, note);
+    }
+    if opted.is_empty() {
+        report.fault(
+            "empty",
+            InputStatus::NotCurrent,
+            &format!("no alerting rule carries the label {METRIC_ALERTS_OPT_IN_LABEL}=\"true\""),
+        );
+    }
+    let sites: Vec<Option<&str>> = input.sites.as_ref().map_or_else(
+        || vec![None],
+        |sites| sites.iter().map(|site| Some(site.as_str())).collect(),
+    );
+    let listed = |instance: &Value| -> bool {
+        instance_site(instance).is_some_and(|site| sites.contains(&Some(site)))
+    };
+    // Per-definition admission: a definition (or one of its sites) whose
+    // condition target cannot be derived is refused alone, and named; every
+    // other definition is evaluated as usual. Definitions that share a token
+    // are all refused: neither may take over the other's condition, which an
+    // open condition then holds as `unreported`.
+    let admissions: Vec<(&str, Admission<'_>)> = opted
+        .iter()
+        .map(|rule| {
+            let name = rule.get("name").and_then(Value::as_str).unwrap_or_default();
+            (name, admit_metric_alert(name, &sites))
+        })
+        .collect();
+    let mut sharing: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (name, admission) in &admissions {
+        if !admission.keyed.is_empty() {
+            sharing
+                .entry(admission.target.as_str())
+                .or_default()
+                .push(name);
+        }
+    }
+    let mut observations = Vec::new();
+    let declared_current = effective.is_some_and(|digest| {
+        declared == Some(digest)
+            && digest.strip_prefix("sha256:").is_some_and(|hex| {
+                hex.len() == 64
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            })
+    });
+    for (rule, (name, admission)) in opted.iter().zip(&admissions) {
+        let name = *name;
+        for rejection in &admission.rejected {
+            report.reject(name, rejection.site, &rejection.target, &rejection.reason);
+        }
+        let shared = sharing
+            .get(admission.target.as_str())
+            .filter(|names| names.len() > 1);
+        if let Some(names) = shared {
+            let names: Vec<String> = names.iter().map(|n| format!("{n:?}")).collect();
+            report.reject(
+                name,
+                None,
+                &admission.target,
+                &format!(
+                    "derived target {:?} is shared by alerts {}",
+                    admission.target,
+                    names.join(", ")
+                ),
+            );
+            continue;
+        }
+        let scope = match unit_alert(rule) {
+            Ok(scope) => scope,
+            Err(error) => {
+                report.reject(name, None, &admission.target, error);
+                continue;
+            }
+        };
+        let keyed: Vec<_> = admission
+            .keyed
+            .iter()
+            .filter(|(site, _)| {
+                scope
+                    .as_ref()
+                    .is_none_or(|scope| scope.site == site.unwrap_or(&context.config.site))
+            })
+            .collect();
+        if scope.is_some() && keyed.is_empty() && !admission.keyed.is_empty() {
+            report.reject(
+                name,
+                None,
+                &admission.target,
+                "attention_site is outside configured coverage",
+            );
+        }
+        if keyed.is_empty() {
+            continue;
+        }
+        let state = rule.get("state").and_then(Value::as_str).unwrap_or("");
+        let health = rule.get("health").and_then(Value::as_str).unwrap_or("");
+        let last_evaluation = rule
+            .get("last_evaluation")
+            .and_then(Value::as_str)
+            .map(rfc3339_seconds);
+        let mut problems: Vec<String> = Vec::new();
+        if health != "ok" {
+            let error = rule
+                .get("last_error")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            problems.push(format!(
+                "health {health:?}: {}",
+                truncate(error.trim(), 120)
+            ));
+        }
+        match (generated_at, last_evaluation) {
+            (Some(at), Some(Ok(evaluated)))
+                if evaluated.saturating_sub(at) > INPUT_FUTURE_SKEW_SECONDS =>
+            {
+                problems.push(format!(
+                    "last evaluated {} s after the document",
+                    evaluated.saturating_sub(at)
+                ));
+            }
+            (Some(at), Some(Ok(evaluated)))
+                if at - evaluated <= input.max_evaluation_age_seconds => {}
+            (Some(at), Some(Ok(evaluated))) => problems.push(format!(
+                "last evaluated {} s before the document",
+                at - evaluated
+            )),
+            _ => problems.push("has no valid last_evaluation".to_owned()),
+        }
+        if !matches!(state, "firing" | "pending" | "inactive") {
+            problems.push(format!("state {state:?} is not recognised"));
+        }
+        for problem in &problems {
+            report.fault(
+                if problem.starts_with("state ") {
+                    "unrecognised"
+                } else {
+                    "indeterminate"
+                },
+                InputStatus::NotCurrent,
+                &format!("alert {name}: {problem}"),
+            );
+        }
+        let instances = rule
+            .get("instances")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let firing: Vec<&Value> = instances
+            .iter()
+            .filter(|i| i.get("state").and_then(Value::as_str) == Some("firing"))
+            .collect();
+        // Firing instances of sites the input does not key: counted and
+        // named once, never a condition.
+        let other_sites: Vec<&Value> = if input.sites.is_some() {
+            firing.iter().copied().filter(|i| !listed(i)).collect()
+        } else {
+            Vec::new()
+        };
+        // vmalert's own data-presence counter: an inactive rule whose query fetched
+        // no series has no evidence either way (the metric is missing, or an
+        // `offset` window has no history yet). That is unknown, not clear, and not
+        // a fault of the input: the rule is warming up or its source is absent.
+        let no_data =
+            state != "firing" && rule.get("last_series_fetched").and_then(Value::as_i64) == Some(0);
+        // The producer's complete per-site firing summary, computed before it
+        // truncates instance detail; instances alone could omit a site's firing
+        // instance at high fan-out.
+        let firing_sites = rule.get("firing_sites").and_then(Value::as_object);
+        let unknown = stale.is_some() || !problems.is_empty();
+        let unknown_why = stale
+            .iter()
+            .chain(problems.iter())
+            .chain(drift.iter())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; ");
+        for (index, (site, keyed_target)) in keyed.into_iter().enumerate() {
+            let site = *site;
+            let component = if scope.is_some() {
+                "service"
+            } else {
+                "host_posture"
+            };
+            let target = match &scope {
+                Some(scope) => format!("{keyed_target}.{}.{}", scope.unit, scope.signal_key),
+                None => keyed_target.clone(),
+            };
+            if let Err(error) = validate_token("target_class", &target, TARGET_MAX) {
+                report.reject(name, site, &target, &error);
+                continue;
+            }
+            let mine: Vec<&Value> = match site {
+                Some(site) => firing
+                    .iter()
+                    .copied()
+                    .filter(|i| instance_site(i) == Some(site))
+                    .collect(),
+                None => firing.clone(),
+            };
+            let present = match site {
+                Some(site) => match firing_sites {
+                    Some(summary) => summary
+                        .get(site)
+                        .and_then(Value::as_u64)
+                        .is_some_and(|n| n > 0),
+                    None => !mine.is_empty(),
+                },
+                None => state == "firing",
+            };
+            let detail_complete = rule["instance_count"].as_u64() == Some(instances.len() as u64);
+            let mut pending = instances
+                .iter()
+                .filter(|i| i["state"] == "pending")
+                .peekable();
+            let pending_recovery = (state == "pending" && pending.peek().is_none())
+                || pending.any(|i| site.is_none() || instance_site(i) == site)
+                || (site.is_some() && !detail_complete && state != "inactive");
+            let scope_problem = scope.as_ref().and_then(|scope| {
+                let structured_scope = match instances.as_slice() {
+                    [] => state == "inactive",
+                    [instance] => matches!(state, "firing" | "pending")
+                        && instance["state"] == state
+                        && instance_site(instance) == Some(scope.site)
+                        && instance.pointer("/labels/systemd_unit").and_then(Value::as_str) == Some(scope.unit),
+                    _ => false,
+                };
+                let summary_matches = firing_sites.is_none_or(|sites| {
+                    if state == "firing" {
+                        sites.len() == 1 && sites.get(scope.site).and_then(Value::as_u64) == Some(1)
+                    } else {
+                        sites.is_empty()
+                    }
+                });
+                if !declared_current {
+                    Some("unit-scoped definition needs a matching declared policy digest")
+                } else if !detail_complete || !structured_scope || !summary_matches
+                    || present != (state == "firing")
+                {
+                    Some("unit-scoped instance evidence is incomplete or conflicts with the declaration")
+                } else if !present && rule["last_series_fetched"].as_u64().is_none_or(|n| n == 0) {
+                    Some("unit-scoped query has no confirmed series coverage")
+                } else {
+                    None
+                }
+            });
+            if let Some(problem) = scope_problem {
+                report.fault(
+                    "indeterminate",
+                    InputStatus::NotCurrent,
+                    &format!("alert {name}: {problem}"),
+                );
+            }
+            let quiet_window = scope.as_ref().and_then(|scope| {
+                if state != "inactive" || unknown || scope_problem.is_some() {
+                    return None;
+                }
+                quiet_unit_window(
+                    &rules,
+                    rule,
+                    scope,
+                    generated_at,
+                    context.now,
+                    input.max_evaluation_age_seconds,
+                )
+            });
+            let unit_window_missing =
+                scope.is_some() && state == "inactive" && quiet_window.is_none();
+            let observation = if unknown || scope_problem.is_some() {
+                Observation::Unknown
+            } else if present {
+                Observation::Present
+            } else if no_data || drift.is_some() || unit_window_missing {
+                Observation::Unknown
+            } else {
+                Observation::Clear
+            };
+            let mut reason: Vec<String> = mine
+                .iter()
+                .take(METRIC_ALERTS_INSTANCES_IN_NOTE)
+                .map(|i| describe_metric_instance(i))
+                .collect();
+            if mine.len() > METRIC_ALERTS_INSTANCES_IN_NOTE {
+                reason.push(format!(
+                    "and {} more",
+                    mine.len() - METRIC_ALERTS_INSTANCES_IN_NOTE
+                ));
+            }
+            let mut reason = if !reason.is_empty() {
+                format!("{name} firing on {}", reason.join("; "))
+            } else if let Some(site) = site {
+                format!("{state}; nothing firing on {site}")
+            } else {
+                state.to_owned()
+            };
+            let attribution = scope
+                .as_ref()
+                .filter(|_| observation == Observation::Present);
+            if let Some(scope) = attribution {
+                let signal = if scope.signal == "oom_kill" {
+                    "OOM kill"
+                } else {
+                    "restart loop"
+                };
+                reason = format!("{signal} for {} on {}. {reason}", scope.unit, scope.site);
+            }
+            let since = mine
+                .iter()
+                .filter_map(|i| i.get("active_at").and_then(Value::as_str))
+                .min();
+            let mut reference = json!({
+                "alert": name,
+                "file": rule.get("file"),
+                "group": rule.get("group"),
+                "state": state,
+                "health": health,
+                "since": since,
+                "instance_count": rule.get("instance_count"),
+                "last_samples": rule.get("last_samples"),
+                "last_series_fetched": rule.get("last_series_fetched"),
+                "firing_sites": rule.get("firing_sites"),
+                "instances": mine.iter().take(8).map(|i| json!({
+                    "labels": i.get("labels"),
+                    "active_at": i.get("active_at"),
+                    "value": i.get("value"),
+                    "summary": i.get("summary").and_then(Value::as_str).map(|s| truncate(s, 200)),
+                })).collect::<Vec<_>>(),
+                "reason": truncate(&reason, 200),
+                "problems": problems,
+                "last_evaluation": rule.get("last_evaluation"),
+                "generated_at": document.get("generated_at"),
+                "policy_sha256": effective,
+            });
+            if let Some(witness) = quiet_window {
+                reference["window_validity"] = json!({
+                    "alert": witness["name"],
+                    "last_evaluation": witness["last_evaluation"],
+                });
+            }
+            if observation == Observation::Clear && pending_recovery {
+                reference["pending_recovery"] = json!(true);
+            }
+            if let Some(scope) = attribution {
+                reference["site"] = json!(scope.site);
+                reference["systemd_unit"] = json!(scope.unit);
+                reference["signal"] = json!(scope.signal);
+            }
+            if let Some(site) = site {
+                reference["site"] = json!(site);
+                reference["instances_other_sites"] = json!(other_sites.len());
+            }
+            let mut note = match observation {
+                Observation::Unknown if !unknown && no_data => format!(
+                    "{name} unknown: query fetched no series (metric missing, or its window has no history yet)"
+                ),
+                Observation::Unknown
+                    if !unknown && scope_problem.is_none() && unit_window_missing =>
+                {
+                    format!("{name} unknown: no fresh exact-unit quiet window")
+                }
+                Observation::Present => truncate(&reason, 200),
+                Observation::Clear => match site {
+                    Some(site) => format!("{name} {state}; nothing firing on {site}"),
+                    None => format!("{name} {state}"),
+                },
+                _ => format!(
+                    "{name} unknown: {}",
+                    scope_problem.map_or_else(|| truncate(&unknown_why, 160), str::to_owned)
+                ),
+            };
+            if index == 0 && !other_sites.is_empty() {
+                let mut names: Vec<&str> = other_sites
+                    .iter()
+                    .map(|i| instance_site(i).unwrap_or("(no site label)"))
+                    .collect();
+                names.sort_unstable();
+                names.dedup();
+                note.push_str(&format!(
+                    "; {} firing on unlisted sites ({})",
+                    other_sites.len(),
+                    truncate(&names.join(", "), 80)
+                ));
+            }
+            observations.push((name, site, component, target, observation, reference, note));
+        }
+    }
+    // Event prefixes omit the component. A host alert and a service alert
+    // with the same final target would submit under the same identity.
+    let mut target_counts = BTreeMap::new();
+    for (_, _, _, target, ..) in &observations {
+        *target_counts.entry(target.clone()).or_insert(0) += 1;
+    }
+    for (name, site, component, target, observation, reference, note) in observations {
+        if target_counts[&target] > 1 {
+            report.reject(
+                name,
+                site,
+                &target,
+                "scoped condition target is shared by multiple definitions",
+            );
+            continue;
+        }
+        push(
+            context,
+            read,
+            "metric-alert-firing",
+            component,
+            Some(&target),
+            &input.label,
+            observation,
+            &reference,
+            note,
+        );
+    }
+    read.reports.push(report);
+}
+
+/// One firing instance for a note: `<site> (<instance>): <summary>`.
+fn describe_metric_instance(instance: &Value) -> String {
+    let labels = instance.get("labels");
+    let site = instance_site(instance).unwrap_or("?");
+    let host = labels
+        .and_then(|l| l.get("instance"))
+        .and_then(Value::as_str)
+        .unwrap_or("?");
+    let summary = instance
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    format!("{site} ({host}): {}", truncate(summary.trim(), 160))
+}
+
+#[cfg(test)]
+mod metric_alert_tests {
+    use super::{admit_metric_alert, metric_alert_site_target, metric_alert_target};
+
+    /// The shared admission vector: `metric-alerts-collect.py --check-targets`
+    /// derives and refuses exactly the same targets.
+    #[test]
+    fn admission_matches_the_shared_target_vector() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../estate/fixtures/metric-alert-targets-v1.json"
+        ))
+        .unwrap();
+        for case in vector["cases"].as_array().unwrap() {
+            let alert = case["alert"].as_str().unwrap();
+            let site = case["site"].as_str();
+            let admission = admit_metric_alert(alert, &[site]);
+            let admitted = admission.rejected.is_empty();
+            let target = match admission.rejected.first() {
+                Some(rejection) => rejection.target.clone(),
+                None => admission.keyed[0].1.clone(),
+            };
+            assert_eq!(case["admitted"].as_bool().unwrap(), admitted, "{case}");
+            assert_eq!(case["target"].as_str().unwrap(), target, "{case}");
+            assert_eq!(
+                case["bytes"].as_u64().unwrap(),
+                target.len() as u64,
+                "{case}"
+            );
+        }
+    }
+
+    /// Definitions sharing a token are all refused (the evaluator's tests
+    /// show it end to end); the vector names groups that share one.
+    #[test]
+    fn shared_vector_collisions_share_a_token() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../estate/fixtures/metric-alert-targets-v1.json"
+        ))
+        .unwrap();
+        for group in vector["collisions"].as_array().unwrap() {
+            for alert in group["alerts"].as_array().unwrap() {
+                assert_eq!(
+                    metric_alert_target(alert.as_str().unwrap()),
+                    group["target"].as_str().unwrap(),
+                    "{group}"
+                );
+            }
+        }
+    }
+
+    /// One site's overflow refuses that site only.
+    #[test]
+    fn an_overflowing_site_is_refused_alone() {
+        let admission = admit_metric_alert(
+            "HostMetricsAcquisitionNeedsAttention",
+            &[Some("testbed"), Some("site-alpha")],
+        );
+        assert_eq!(
+            admission.keyed,
+            [(
+                Some("testbed"),
+                "host-metrics-acquisition-needs-attention.testbed".to_owned()
+            )]
+        );
+        assert_eq!(admission.rejected.len(), 1);
+        assert_eq!(admission.rejected[0].site, Some("site-alpha"));
+        assert!(admission.rejected[0].reason.contains("is 51 bytes"));
+        let admission = admit_metric_alert("-Leading", &[Some("west")]);
+        assert!(admission.keyed.is_empty());
+        assert_eq!(admission.rejected[0].site, None);
+    }
+
+    /// The 2026-10-22 testbed drill: the 43-byte token of
+    /// `ServiceMetricsObservationNeedsAttention` keyed by `.testbed` is 51
+    /// bytes, and the refusal says so.
+    #[test]
+    fn the_drill_rule_is_refused_with_its_byte_count() {
+        let admission = admit_metric_alert(
+            "ServiceMetricsObservationNeedsAttention",
+            &[Some("testbed")],
+        );
+        assert!(admission.keyed.is_empty());
+        let (target, reason) = (&admission.rejected[0].target, &admission.rejected[0].reason);
+        assert_eq!(
+            target,
+            "service-metrics-observation-needs-attention.testbed"
+        );
+        assert_eq!(
+            reason,
+            "derived target \"service-metrics-observation-needs-attention.testbed\" is 51 bytes (43-byte alert token, \".\", 7-byte site \"testbed\"); the condition target bound is 48 bytes"
+        );
+    }
+
+    #[test]
+    fn alert_names_become_stable_targets() {
+        assert_eq!(
+            metric_alert_target("HostSwapExhausted"),
+            "host-swap-exhausted"
+        );
+        assert_eq!(
+            metric_alert_target("HostIoPressureHigh"),
+            "host-io-pressure-high"
+        );
+        assert_eq!(metric_alert_target("NQ2Down"), "nq2-down");
+        assert_eq!(
+            metric_alert_target("already-kebab_case.1"),
+            "already-kebab_case.1"
+        );
+        assert_eq!(
+            metric_alert_target("Spaces And/Slashes"),
+            "spaces-and-slashes"
+        );
+        assert_eq!(metric_alert_target(&"A".repeat(60)).len(), 48);
+    }
+
+    /// A site-keyed target is `<alert>.<site>` and must fit the 48-byte
+    /// target bound without truncation.
+    #[test]
+    fn site_keyed_targets_keep_the_target_bound() {
+        assert_eq!(
+            metric_alert_site_target("host-swap-exhausted", Some("west")).unwrap(),
+            "host-swap-exhausted.west"
+        );
+        assert_eq!(
+            metric_alert_site_target("host-swap-exhausted", None).unwrap(),
+            "host-swap-exhausted"
+        );
+        let base = "z".repeat(43);
+        assert_eq!(
+            metric_alert_site_target(&base, Some("west")).unwrap().len(),
+            48
+        );
+        let base = "z".repeat(44);
+        assert!(metric_alert_site_target(&base, Some("west")).is_err());
+        assert!(metric_alert_site_target(&base, None).is_ok());
+        let base = "z".repeat(48);
+        assert!(metric_alert_site_target(&base, Some("x")).is_err());
+    }
 }

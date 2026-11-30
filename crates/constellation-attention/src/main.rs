@@ -7,10 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use constellation_attention::build_info;
 use constellation_attention::config::Config;
 use constellation_attention::engine::{self, PassOptions};
-use constellation_attention::intent::policy_digest;
+use constellation_attention::intent::policy_digest_with;
 use constellation_attention::registry::{
-    PAGE_RESEND_SECONDS, REGISTRY_VERSION, RESEND_INTERVAL_SECONDS, RESOLVE_CONFIRM_SECONDS, RULES,
-    UNKNOWN_GAP_SECONDS,
+    NOTICE_RETRY_SECONDS, PAGE_RESEND_SECONDS, REGISTRY_VERSION, RESEND_INTERVAL_SECONDS,
+    RESOLVE_CONFIRM_SECONDS, RULES, UNKNOWN_GAP_SECONDS,
 };
 use constellation_attention::state::State;
 use constellation_attention::util::parse_rfc3339;
@@ -18,7 +18,7 @@ use serde_json::json;
 
 const USAGE: &str = "usage:
   constellation-attention --version | --build-info
-  constellation-attention evaluate --config FILE [--dry-run] [--now RFC3339]
+  constellation-attention evaluate --config FILE [--dry-run | --service-exit] [--now RFC3339]
   constellation-attention state --config FILE
   constellation-attention reset-clock --config FILE
   constellation-attention rules
@@ -28,6 +28,7 @@ struct Arguments {
     command: String,
     config: Option<PathBuf>,
     dry_run: bool,
+    service_exit: bool,
     now: Option<String>,
 }
 
@@ -37,6 +38,7 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Arguments, String> {
         command,
         config: None,
         dry_run: false,
+        service_exit: false,
         now: None,
     };
     while let Some(flag) = raw.next() {
@@ -48,8 +50,12 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Arguments, String> {
                 arguments.now = Some(raw.next().ok_or("--now needs an RFC3339 time")?);
             }
             "--dry-run" if arguments.command == "evaluate" => arguments.dry_run = true,
+            "--service-exit" if arguments.command == "evaluate" => arguments.service_exit = true,
             other => return Err(format!("unexpected argument {other:?}\n{USAGE}")),
         }
+    }
+    if arguments.dry_run && arguments.service_exit {
+        return Err("--service-exit requires a real pass".into());
     }
     Ok(arguments)
 }
@@ -117,6 +123,7 @@ fn run() -> Result<u8, (u8, String)> {
                 "registry": REGISTRY_VERSION,
                 "resolve_confirm_seconds": RESOLVE_CONFIRM_SECONDS,
                 "resend_interval_seconds": RESEND_INTERVAL_SECONDS,
+                "notice_trigger_retry_seconds": NOTICE_RETRY_SECONDS,
                 "page_resend_seconds": PAGE_RESEND_SECONDS,
                 "unknown_gap_seconds": UNKNOWN_GAP_SECONDS,
                 "rules": RULES,
@@ -140,7 +147,7 @@ fn run() -> Result<u8, (u8, String)> {
                 "valid": true,
                 "site": config.site,
                 "registry": REGISTRY_VERSION,
-                "attention_policy_digest": policy_digest(&rules, &config.remediation.targets),
+                "attention_policy_digest": policy_digest_with(&rules, &config.remediation.targets, &config.suspensions),
                 "rules": engine::rules_report(&rules, &config),
             }));
             Ok(0)
@@ -176,8 +183,15 @@ fn run() -> Result<u8, (u8, String)> {
                 "inputs": result.report["inputs"].as_array().map_or(0, Vec::len),
                 "conditions": result.report["conditions"].as_array().map_or(0, Vec::len),
                 "intents": result.report["intents"],
+                "exit_code": result.report["exit_code"],
+                "exit_class": result.report["exit_class"],
             });
             println!("{}", serde_json::to_string(&summary).unwrap_or_default());
+            // A published input-only fault is a completed service pass. The
+            // report retains its degraded outcome for input-health consumers.
+            if arguments.service_exit && result.report["exit_class"] == "input_error" {
+                return Ok(0);
+            }
             Ok(u8::try_from(result.exit_code).unwrap_or(1))
         }
         _ => Err((2, USAGE.to_owned())),

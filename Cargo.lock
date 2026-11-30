@@ -80,7 +80,7 @@ checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
 
 [[package]]
 name = "constellation-attention"
-version = "0.1.0"
+version = "0.1.10"
 dependencies = [
  "constellation-status-projection",
  "rusqlite",
@@ -665,6 +665,19 @@ version = "0.1.0"
 dependencies = [
  "pulse-types",
  "serde_json",
+]
+
+[[package]]
+name = "pulse-m2-support"
+version = "0.1.0"
+dependencies = [
+ "pulse-nq-load-support",
+ "rand_core 0.6.4",
+ "serde",
+ "serde_jcs",
+ "serde_json",
+ "sha2",
+ "toml",
 ]
 
 [[package]]
@@ -1380,16 +1393,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "pulse-m2-support"
-version = "0.1.0"
-dependencies = [
- "pulse-nq-load-support",
- "rand_core 0.6.4",
- "serde",
- "serde_jcs",
- "serde_json",
- "sha2",
- "toml",
-]

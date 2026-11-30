@@ -11,16 +11,20 @@ use serde_json::{Value, json};
 
 use crate::condition::ConditionKey;
 use crate::config::{Config, EffectiveRule};
-use crate::inputs::{self, Context, INPUT_CAUSES, InputReport, InputStatus, Observation, Observed};
+use crate::digest::{LONG_OPEN_SECONDS, PersistentIncident};
+use crate::inputs::{
+    self, ADMISSION_KINDS, Context, INPUT_CAUSES, InputReport, InputStatus, Observation, Observed,
+    REJECTED_CAUSE,
+};
 use crate::intent::{self, Action, INTENT_V1, INTENT_V2, IntentInput, ResolveReason};
 use crate::nq;
 use crate::registry::{
-    Class, PAGE_RESEND_SECONDS, REGISTRY_VERSION, RESEND_INTERVAL_SECONDS, RESOLVE_CONFIRM_SECONDS,
-    UNKNOWN_GAP_SECONDS,
+    Class, NOTICE_RETRY_SECONDS, PAGE_RESEND_SECONDS, REGISTRY_VERSION, RESEND_INTERVAL_SECONDS,
+    RESOLVE_CONFIRM_SECONDS, ResponseClass, UNKNOWN_GAP_SECONDS,
 };
 use crate::remediation::{self, PageDecision};
 use crate::state::{ConditionState, LastIntent, State};
-use crate::util::{format_seconds, read_bounded, write_atomic};
+use crate::util::{format_seconds, read_bounded, truncate, write_atomic};
 
 pub const REPORT_SCHEMA: &str = "constellation.attention_report.v1";
 const INPUT_UNAVAILABLE: &str = "evaluator-input-unavailable";
@@ -241,20 +245,57 @@ fn ensure_dir(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("cannot create {}: {error}", path.display()))
 }
 
+/// Errors before this pass prepares its report leave prior liveness untouched.
+/// Publication can fail after rename, so retain the same-pass prepared report
+/// for a best-effort fatal correction without inventing early observations.
+pub fn evaluate(config: &Config, options: &PassOptions) -> Result<PassResult, String> {
+    let _lock = lock(config, options.dry_run)?;
+    let mut prepared = None;
+    let result = evaluate_locked(config, options, &mut prepared);
+    let output = if options.dry_run {
+        config.state_dir().join("dry-run")
+    } else {
+        config.state_dir()
+    };
+    finish_pass(result, prepared, &output.join("report.json"))
+}
+
+fn finish_pass(
+    result: Result<PassResult, String>,
+    prepared: Option<Value>,
+    path: &Path,
+) -> Result<PassResult, String> {
+    if let (Err(error), Some(mut report)) = (&result, prepared) {
+        report["exit_code"] = json!(1);
+        report["exit_class"] = json!("evaluator_error");
+        report["first_error"] = json!(error.lines().next().unwrap_or_default());
+        write_atomic(
+            path,
+            &serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?,
+        )
+        .map_err(|failure| format!("{error}; cannot correct prepared report: {failure}"))?;
+    }
+    result
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "The pass is one ordered sequence: read, reconcile, persist, submit, report."
 )]
-pub fn evaluate(config: &Config, options: &PassOptions) -> Result<PassResult, String> {
+fn evaluate_locked(
+    config: &Config,
+    options: &PassOptions,
+    prepared: &mut Option<Value>,
+) -> Result<PassResult, String> {
     let rules = config.effective_rules();
-    let digest = intent::policy_digest(&rules, &config.remediation.targets);
+    let digest =
+        intent::policy_digest_with(&rules, &config.remediation.targets, &config.suspensions);
     let state_dir = config.state_dir();
     let output_dir = if options.dry_run {
         state_dir.join("dry-run")
     } else {
         state_dir.clone()
     };
-    let _lock = lock(config, options.dry_run)?;
     let mut state = State::load(&config.state_path, &config.site)?;
     let now = options.now;
     if now < state.updated_at {
@@ -346,6 +387,7 @@ pub fn evaluate(config: &Config, options: &PassOptions) -> Result<PassResult, St
             || observed.contains_key(id)
             || condition.key.rule == INPUT_UNAVAILABLE
             || !current_labels.contains(&condition.input_label)
+            || retired_target(config, condition)
         {
             continue;
         }
@@ -374,6 +416,10 @@ pub fn evaluate(config: &Config, options: &PassOptions) -> Result<PassResult, St
                 if report.kind == "host_posture" && *cause == "stale" {
                     continue;
                 }
+                // Per-definition admission exists only for these kinds.
+                if *cause == REJECTED_CAUSE && !ADMISSION_KINDS.contains(&report.kind) {
+                    continue;
+                }
                 let Ok(key) = ConditionKey::new(
                     &config.site,
                     report.component,
@@ -397,13 +443,10 @@ pub fn evaluate(config: &Config, options: &PassOptions) -> Result<PassResult, St
                     } else {
                         Observation::Unknown
                     },
-                    reference: json!({
-                        "input": report.label,
-                        "kind": report.kind,
-                        "status": report.status,
-                        "cause": cause,
-                    }),
-                    note: if report.causes.contains(cause) {
+                    reference: input_fault_reference(report, cause),
+                    note: if *cause == REJECTED_CAUSE {
+                        rejected_note(report)
+                    } else if report.causes.contains(cause) {
                         report.error.clone().unwrap_or_default()
                     } else {
                         String::new()
@@ -428,6 +471,8 @@ pub fn evaluate(config: &Config, options: &PassOptions) -> Result<PassResult, St
     // Conditions whose deferred page is due this pass (page route only).
     let mut deferred_pages: BTreeSet<String> = BTreeSet::new();
     let mut condition_reports = Vec::new();
+    let mut persistent_incidents = Vec::new();
+    let mut suppressed = Vec::new();
     for id in &ids {
         let item = observed.get(id);
         let condition = state.conditions.entry(id.clone()).or_insert_with(|| {
@@ -454,6 +499,11 @@ pub fn evaluate(config: &Config, options: &PassOptions) -> Result<PassResult, St
         let rule = rule_for(&rules, &condition.key.rule);
         let (observation, note) = if let Some(item) = item {
             (item.observation, item.note.clone())
+        } else if retired_target(config, condition) {
+            (
+                Observation::Removed,
+                "target retired from supervision by the operator".into(),
+            )
         } else if condition.key.rule == INPUT_UNAVAILABLE {
             // Every configured input reports every fault class, so an
             // unreported one names a removed input or an older key format.
@@ -492,6 +542,34 @@ pub fn evaluate(config: &Config, options: &PassOptions) -> Result<PassResult, St
                     "rule disabled or its input kind not configured".into(),
                 ),
             }
+        };
+        // A suspended definition is held, never evaluated: an open condition stays
+        // open (no recovery is claimed) and nothing triggers.
+        let suspension = config.suspensions.iter().find(|s| s.covers(&condition.key));
+        let (observation, note) = match suspension {
+            Some(s) => (
+                Observation::Unknown,
+                format!("suspended by {}: {}", s.owner, s.reason),
+            ),
+            None if condition.active
+                && observation == Observation::Clear
+                && item.is_some_and(|item| item.reference["pending_recovery"] == true) =>
+            {
+                // Pending breaks a clear interval. It cannot supply time
+                // toward recovery when the producer next reports clear.
+                condition.clear_since = None;
+                condition.unknown_since = None;
+                suppressed.push(json!({
+                    "condition_id": id,
+                    "transition_id": condition.transition_at.map(|at| intent::event_id(&condition.key, Action::Trigger, at)),
+                    "reason": "metric_pending_holds_episode",
+                }));
+                (
+                    Observation::Unknown,
+                    "metric alert pending; recovery not confirmed".into(),
+                )
+            }
+            None => (observation, note),
         };
         let persistence = rule.map_or(0, EffectiveRule::persistence_seconds);
         // A resolve clears first_seen and clear_since: keep when the window
@@ -533,6 +611,21 @@ pub fn evaluate(config: &Config, options: &PassOptions) -> Result<PassResult, St
             condition.page_deferred = false;
             deferred_pages.insert(id.clone());
         }
+        if condition.active
+            && let Some(opened) = condition.transition_at.or(condition.first_seen)
+            && now.saturating_sub(opened) >= LONG_OPEN_SECONDS
+        {
+            persistent_incidents.push(PersistentIncident {
+                condition_id: id.clone(),
+                incident_ref: intent::incident_ref(id),
+                rule: condition.key.rule.clone(),
+                target_class: condition.key.target_class.clone(),
+                opened_at: format_seconds(opened),
+                open_seconds: now.saturating_sub(opened),
+                observation,
+                suspended: suspension.is_some(),
+            });
+        }
         condition_reports.push(json!({
             "id": id,
             "rule": condition.key.rule,
@@ -548,8 +641,10 @@ pub fn evaluate(config: &Config, options: &PassOptions) -> Result<PassResult, St
             "response_policy": policy.as_str(),
             "remediation_window_until": window_until,
             "page_deferred": condition.page_deferred,
+            "suspended": suspension,
         }));
     }
+    persistent_incidents.sort_by_key(|item| std::cmp::Reverse(item.open_seconds));
 
     // Plan: one intent per condition and route per pass.
     let intents_dir = output_dir.join("intents");
@@ -713,12 +808,30 @@ pub fn evaluate(config: &Config, options: &PassOptions) -> Result<PassResult, St
             let Some((operation, waits)) = follow_up(last, &snapshot, config) else {
                 continue;
             };
-            let interval = if operation == Operation::Resubmit {
-                PAGE_RESEND_SECONDS
-            } else {
-                RESEND_INTERVAL_SECONDS
+            let interval = match operation {
+                Operation::Resubmit => PAGE_RESEND_SECONDS,
+                _ => RESEND_INTERVAL_SECONDS,
             };
             if waits && now - last.at < interval {
+                continue;
+            }
+            if operation == Operation::SubmitAgain
+                && last.action == Action::Trigger.as_str()
+                && role == "notice"
+                && rule_for(&rules, &snapshot.key.rule).is_some_and(|rule| {
+                    rule.class == Class::Notice && rule.rule.response_class != ResponseClass::Page
+                })
+                && now.saturating_sub(last.at) < NOTICE_RETRY_SECONDS
+            {
+                suppressed.push(json!({
+                    "condition_id": id,
+                    "route_role": role,
+                    "route": last.route,
+                    "transition_id": last.transition_id,
+                    "stable_event_id": last.stable_event_id,
+                    "retry_at": format_seconds(last.at.saturating_add(NOTICE_RETRY_SECONDS)),
+                    "reason": "ordinary_notice_retry_wait",
+                }));
                 continue;
             }
             let Some(action) = Action::parse(&last.action) else {
@@ -1021,10 +1134,54 @@ pub fn evaluate(config: &Config, options: &PassOptions) -> Result<PassResult, St
             .collect()
     };
     delivery_problem |= !unresolved.is_empty();
+    // After the state is saved: a failed digest never holds a transition back.
+    let digest_attempt = if options.dry_run {
+        None
+    } else {
+        crate::digest::send_if_due(
+            config,
+            &state,
+            &rules,
+            &read.reports,
+            &persistent_incidents,
+            &digest,
+            now,
+        )?
+    };
+    if let Some(attempt) = &digest_attempt {
+        delivery_problem |= !attempt["settled"].as_bool().unwrap_or(false);
+    }
+    // A rejected definition leaves its input `ok` but is still an input
+    // problem: the pass exits 3, and the report tells the two apart (status
+    // `ok`, cause `rejected`, `rejected_rules`).
     let input_problem = read
         .reports
         .iter()
-        .any(|report| report.status != InputStatus::Ok);
+        .any(|report| report.status != InputStatus::Ok || !report.causes.is_empty());
+    // Include log failures in the same pass's durable outcome, retaining this
+    // deployed line's process exit convention (0 clean, 3 input/delivery).
+    let intent_log_error = if !options.dry_run && !intent_reports.is_empty() {
+        append_intent_log(&state_dir, &format_seconds(now), &intent_reports)
+            .err()
+            .map(|error| format!("intent_log_unwritable {error}"))
+    } else {
+        None
+    };
+    if let Some(error) = &intent_log_error {
+        eprintln!("{error}");
+        delivery_problem = true;
+    }
+    let exit_code = if input_problem || delivery_problem {
+        3
+    } else {
+        0
+    };
+    let exit_class = match (input_problem, delivery_problem) {
+        (false, false) => "clean",
+        (true, false) => "input_error",
+        (false, true) => "delivery_error",
+        (true, true) => "input_and_delivery_error",
+    };
     let report = json!({
         "schema": REPORT_SCHEMA,
         "site": config.site,
@@ -1036,22 +1193,188 @@ pub fn evaluate(config: &Config, options: &PassOptions) -> Result<PassResult, St
         "rules": rules_report(&rules, config),
         "inputs": read.reports.iter().collect::<Vec<&InputReport>>(),
         "conditions": condition_reports,
+        "persistent_incidents": persistent_incidents,
         "intents": intent_reports,
+        "suppressed_notifications": {"count": suppressed.len(), "entries": suppressed},
         "unresolved_deliveries": unresolved,
         "dropped_triggers": dropped_triggers,
+        "exit_code": exit_code,
+        "exit_class": exit_class,
+        "intent_log_error": intent_log_error,
     });
+    let mut report = report;
+    if let Some(attempt) = digest_attempt {
+        report["digest"] = attempt;
+    }
+    report["first_error"] = json!(first_pass_error(&report));
     let mut bytes = serde_json::to_vec_pretty(&report).map_err(|error| error.to_string())?;
     bytes.push(b'\n');
     ensure_dir(&output_dir)?;
+    // The writer may rename successfully before parent open/fsync fails.
+    // Save only this fully assembled evaluation, before attempting publication.
+    *prepared = Some(report.clone());
     write_atomic(&output_dir.join("report.json"), &bytes)?;
-    Ok(PassResult {
-        report,
-        exit_code: if input_problem || delivery_problem {
-            3
-        } else {
-            0
-        },
+    Ok(PassResult { report, exit_code })
+}
+
+/// First failure in report order, reduced to one line for status consumers.
+fn first_pass_error(report: &Value) -> Option<String> {
+    if report["exit_code"] == 0 {
+        return None;
+    }
+    let input = report["inputs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|input| {
+            input["status"] != "ok" || input["causes"].as_array().is_some_and(|c| !c.is_empty())
+        });
+    let error = input
+        .map(|input| {
+            format!(
+                "input {}: {}",
+                input["label"].as_str().unwrap_or("unknown"),
+                input["error"]
+                    .as_str()
+                    .map_or_else(|| input["causes"].to_string(), str::to_owned)
+            )
+        })
+        .or_else(|| {
+            ["intents", "dropped_triggers", "unresolved_deliveries"]
+                .into_iter()
+                .flat_map(|key| report[key].as_array().into_iter().flatten())
+                .find(|item| {
+                    !(matches!(item["outcome"].as_str(), Some("accepted" | "not_submitted"))
+                        || item["outcome"] == "refused" && report["network_enabled"] == false)
+                })
+                .map(|item| {
+                    format!(
+                        "delivery {}: {}",
+                        item["condition_id"].as_str().unwrap_or("unknown"),
+                        item["error"]
+                            .as_str()
+                            .unwrap_or_else(|| item["outcome"].as_str().unwrap_or("unknown"))
+                    )
+                })
+        })
+        .or_else(|| {
+            (report["digest"]["settled"] == false).then(|| {
+                format!(
+                    "digest: {}",
+                    report["digest"]["error"].as_str().unwrap_or_else(|| {
+                        report["digest"]["outcome"].as_str().unwrap_or("unsettled")
+                    })
+                )
+            })
+        })
+        .or_else(|| report["intent_log_error"].as_str().map(str::to_owned))
+        .or_else(|| {
+            Some(format!(
+                "pass: {}",
+                report["exit_class"].as_str().unwrap_or("error")
+            ))
+        });
+    error.map(|error| error.lines().next().unwrap_or_default().to_owned())
+}
+
+/// The reference of an input-fault condition. For `rejected`, the refused
+/// definitions by fault and the reason, so the notice names them.
+fn input_fault_reference(report: &InputReport, cause: &str) -> Value {
+    let mut reference = json!({
+        "input": report.label,
+        "kind": report.kind,
+        "status": report.status,
+        "cause": cause,
+    });
+    if cause == REJECTED_CAUSE && !report.rejected_rules.is_empty() {
+        reference["rejected_rules"] = json!(
+            report
+                .rejected_rules
+                .iter()
+                .map(|rule| &rule["fault"])
+                .collect::<Vec<_>>()
+        );
+        // Names first, so every rejected definition and the incident
+        // reference fit the notice; the byte detail is in report.json.
+        reference["reason"] = json!(truncate(&rejected_names(report), 400));
+    }
+    reference
+}
+
+/// `rejected rules: A, B (site); see report.json rejected_rules`.
+pub fn rejected_names(report: &InputReport) -> String {
+    let mut names: Vec<String> = report
+        .rejected_rules
+        .iter()
+        .map(|rule| {
+            let name = rule["rule"].as_str().unwrap_or_default();
+            match rule["site"].as_str() {
+                Some(site) => format!("{name} ({site})"),
+                None => name.to_owned(),
+            }
+        })
+        .collect();
+    names.dedup();
+    format!(
+        "rejected rules: {}; see report.json {}.rejected_rules",
+        names.join(", "),
+        report.label
+    )
+}
+
+/// `<fault>: <reason>` for every rejected definition of the input.
+fn rejected_note(report: &InputReport) -> String {
+    report
+        .rejected_rules
+        .iter()
+        .map(|rule| {
+            format!(
+                "{}: {}",
+                rule["fault"].as_str().unwrap_or_default(),
+                rule["reason"].as_str().unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// An NQ-status condition whose target the operator listed in
+/// `[inputs.nq_status] retired_targets`.
+fn retired_target(config: &Config, condition: &ConditionState) -> bool {
+    config.inputs.nq_status.as_ref().is_some_and(|input| {
+        condition.input_label == input.label
+            && condition
+                .key
+                .target_class
+                .as_ref()
+                .is_some_and(|target| input.retired_targets.contains(target))
     })
+}
+
+/// The newest 1 MiB of delivery outcomes, with one rotated predecessor.
+const INTENT_LOG_MAX: u64 = 1024 * 1024;
+
+fn append_intent_log(state_dir: &Path, at: &str, reports: &[IntentReport]) -> Result<(), String> {
+    use std::io::Write as _;
+    let path = state_dir.join("intents.jsonl");
+    if fs::metadata(&path).is_ok_and(|meta| meta.len() > INTENT_LOG_MAX) {
+        fs::rename(&path, state_dir.join("intents.jsonl.1")).map_err(|error| error.to_string())?;
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut lines = String::new();
+    for report in reports {
+        let mut value = serde_json::to_value(report).map_err(|error| error.to_string())?;
+        value["at"] = json!(at);
+        lines.push_str(&serde_json::to_string(&value).map_err(|error| error.to_string())?);
+        lines.push('\n');
+    }
+    file.write_all(lines.as_bytes())
+        .map_err(|error| error.to_string())
 }
 
 fn prune_intents(dir: &Path, state: &State) {
@@ -1093,6 +1416,12 @@ pub fn rules_report(rules: &[EffectiveRule], config: &Config) -> Vec<Value> {
                 "persistence_seconds": rule.persistence_seconds(),
                 "input": rule.rule.input,
                 "input_configured": config.has_input(rule.rule.input),
+                "condition": rule.rule.condition,
+                "operator_response": rule.rule.operator_response,
+                "runbook": {
+                    "document": rule.rule.runbook_document,
+                    "anchor": rule.rule.runbook_anchor,
+                },
             })
         })
         .collect()
@@ -1120,4 +1449,53 @@ pub fn reset_clock(config: &Config, now: i64) -> Result<Value, String> {
 #[must_use]
 pub fn state_path(config: &Config) -> PathBuf {
     config.state_path.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_pass_error;
+    use serde_json::json;
+
+    #[test]
+    fn late_failure_corrects_only_this_pass_completed_report_exit_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.json");
+        let completed = json!({
+            "schema": super::REPORT_SCHEMA, "evaluated_at": "2026-10-02T12:00:00Z",
+            "conditions": [{"id": "retained"}], "inputs": [], "intents": [],
+            "exit_code": 0, "exit_class": "clean", "first_error": null,
+        });
+        std::fs::write(&path, serde_json::to_vec(&completed).unwrap()).unwrap();
+        let prior = std::fs::read(&path).unwrap();
+        assert!(super::finish_pass(Err("early failure".into()), None, &path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), prior);
+        assert!(
+            super::finish_pass(
+                Err("late failure\nmore".into()),
+                Some(completed.clone()),
+                &path
+            )
+            .is_err()
+        );
+        let mut expected = completed;
+        expected["exit_code"] = json!(1);
+        expected["exit_class"] = json!("evaluator_error");
+        expected["first_error"] = json!("late failure");
+        let actual: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn log_failure_is_reported_even_without_input_or_delivery_rows() {
+        assert_eq!(
+            first_pass_error(&json!({
+                "exit_code": 3,
+                "exit_class": "delivery_error",
+                "intent_log_error": "intent_log_unwritable: permission denied\nmore detail",
+            }))
+            .as_deref(),
+            Some("intent_log_unwritable: permission denied"),
+        );
+    }
 }

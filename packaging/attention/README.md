@@ -50,13 +50,13 @@ git archive "$commit" | tar -x -C "$src"
 ( cd "$src" && mkdir -p .cargo && \
   CARGO_NET_OFFLINE=true cargo +1.94.0 vendor --locked vendor > .cargo/config.toml )
 docker run --rm --network none -v "$src":/work -w /work \
-  -e MONITOR_SOURCE_COMMIT="$commit" \
+  -e MONITOR_SOURCE_COMMIT="$commit" -e MONITOR_BUILD_IDENTITY="attention-$commit" \
   -e SOURCE_DATE_EPOCH="$(git log -1 --format=%ct "$commit")" \
   jammy-packager:1 bash -c '
     cargo build --release --locked --offline -p constellation-attention &&
-    packaging/attention/build-deb.sh 0.1.0 amd64 target/release dist;
+    packaging/attention/build-deb.sh 0.1.6 amd64 target/release dist;
     rc=$?; chown -R '"$(id -u):$(id -g)"' /work; exit $rc'
-ls "$src/dist"   # constellation-attention_0.1.0_amd64.deb and .sha256
+ls "$src/dist"   # constellation-attention_0.1.6_amd64.deb and .sha256
 ```
 
 `build-deb.sh VERSION ARCH BIN_DIR OUT_DIR` refuses a binary whose
@@ -70,7 +70,7 @@ The postinst only creates `/var/lib/constellation-attention` (0700 nq:nq)
 when the `nq` account exists and reloads systemd; it never writes
 configuration or secrets and never enables or starts the timer. Purge
 removes the state directory. Install with `sudo apt install
-./constellation-attention_0.1.0_amd64.deb`, then continue at "Qualify before
+./constellation-attention_0.1.6_amd64.deb`, then continue at "Qualify before
 enabling" (copy the example to `attention.toml` and create
 `nq-routes.env` as below).
 
@@ -97,7 +97,7 @@ local_file) and, if set, the `page_route` (pagerduty) as described in NQ's
 
 The unit writes NQ's notification custody into NQ's store, so its
 `ReadWritePaths=` must name the parent directory of `database_path` in that
-NQ configuration. The packaged unit names `/var/lib/nq-ops` (the Linode:
+NQ configuration. The packaged unit names `/var/lib/nq-ops` (the reference host:
 `/etc/nq/nqd-ops.toml`, `database_path = "/var/lib/nq-ops/nq.db"`) and an
 optional `-/var/lib/nq`. A host whose store lives elsewhere needs a drop-in
 (`systemctl edit constellation-attention.service`); otherwise every
@@ -118,7 +118,7 @@ watchers are added. Do not give a host-posture input the label of an NQ
 filesystem watcher id.
 
 Saved checks: each configured reference reads one raw `nq --json
-saved-check evaluate REF ...` document. On the Linode the check timer writes
+saved-check evaluate REF ...` document. On the reference host the check timer writes
 one per reference at `/var/lib/nq-ops-results/<reference>.json`; the
 `latest.json` run summary is not accepted (see ATTENTION.md,
 `sqlite-health`).
@@ -161,7 +161,7 @@ one per reference at `/var/lib/nq-ops-results/<reference>.json`; the
    Notices go through `nq notification deliver-local` (destination
    `local-inbox:attention-test`) and land as files; inspect them with
    `nq --config /etc/nq/nqd-ops.toml notification inspect`. A by-hand
-   `deliver-local` through such a route has been accepted on the Linode
+   `deliver-local` through such a route has been accepted on the reference host
    (route `attention-test`); this step qualifies the evaluator's own passes
    through it.
 
@@ -177,8 +177,9 @@ one per reference at `/var/lib/nq-ops-results/<reference>.json`; the
    `sudo systemctl enable --now constellation-attention.timer`.
 7. Watch `journalctl -u constellation-attention`, `report.json` and
    `constellation-attention state --config ...`. A unit in `failed` state
-   (exit 3) means an input is not current, a delivery was not accepted or a
-   trigger was dropped; exit 1 means the pass could not run (state lock,
+   (exit 3) means a delivery was not accepted or a trigger was dropped.
+   Read the report and journal summary for input-only degradation. Exit 1
+   means the pass could not run (state lock,
    malformed state, clock moved backwards). After a corrected forward clock
    step, confirm the clock and run `sudo -u nq constellation-attention
    reset-clock --config /etc/constellation-attention/attention.toml`
@@ -202,3 +203,24 @@ notice keys).
 
 Remove: `systemctl disable --now constellation-attention.timer`. The state
 directory holds only condition state, the last report and intent files.
+
+## Executable identity receipt
+
+`--build-info` retains `constellation.attention_build_info.v1`, including
+`minimum_nq` and the registry identity, and adds the builder's `build_id`,
+compiler target and debug-assertions flag. Source and build identities come
+only from `MONITOR_SOURCE_COMMIT` (full lowercase commit) and
+`MONITOR_BUILD_IDENTITY` (1–256 printable ASCII bytes without spaces).
+Missing development declarations are reported as unavailable/null; malformed
+explicit declarations fail compilation. The compiler and target come from Cargo.
+These are declarations, not verification that a builder used the named source.
+
+Assembly probes the staged copy, checks the expected source/build, version,
+minimum NQ, compiler, profile and package architecture, and hashes that same
+copy before and after the probe. It embeds `build-identity.json` under the
+package documentation directory and emits the identical sidecar beside the
+Debian package and its checksum. The receipt schema is
+`constellation.attention.package_build_identity.v1`. A receipt proves which
+bytes the builder packaged under exclusive staging custody; it grants no
+runtime authority or qualification status. Existing operational schemas and
+the minimum NQ requirement are unchanged.

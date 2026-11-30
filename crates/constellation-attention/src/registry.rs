@@ -5,13 +5,15 @@
 use serde::Serialize;
 
 /// Identity of this registry revision. Bump it whenever a rule's meaning changes.
-pub const REGISTRY_VERSION: &str = "constellation.attention_registry.v4";
+pub const REGISTRY_VERSION: &str = "constellation.attention_registry.v8";
 
 /// How long a cleared condition must stay clear before it is resolved.
 pub const RESOLVE_CONFIRM_SECONDS: i64 = 120;
 
 /// Minimum spacing between delivery retries for one condition and route.
 pub const RESEND_INTERVAL_SECONDS: i64 = 900;
+/// Minimum spacing for same-event trigger retries of ordinary notices without NQ custody.
+pub const NOTICE_RETRY_SECONDS: i64 = 300;
 /// Spacing of `PagerDuty` resubmissions of a retained record that was not
 /// accepted. NQ's runbook: retryable, resubmit after a pause. `PagerDuty`'s
 /// dedup key makes the repeat idempotent at the destination.
@@ -100,6 +102,11 @@ pub enum InputKind {
     HostPostureOrNqStatus,
     Nightshift,
     SavedCheck,
+    /// The estate collector's per-service verdicts.
+    Estate,
+    /// vmalert's loaded alerting rules, their state and health, as one
+    /// bounded document; only rules that opt in are evaluated.
+    MetricAlerts,
     /// The evaluator's own view of whether its configured inputs are readable.
     Evaluator,
     /// Not deployed; the rule exists so the registry matches Cartography.
@@ -191,7 +198,7 @@ pub struct Rule {
 const CARTOGRAPHY: &str = "cartography:architecture/beta-observability/docs/RUNBOOKS.md";
 const MONITOR: &str = "constellation-monitor:docs/ATTENTION.md";
 
-pub const RULES: [Rule; 10] = [
+pub const RULES: [Rule; 14] = [
     Rule {
         id: "host-posture-unknown",
         version: 1,
@@ -215,7 +222,7 @@ pub const RULES: [Rule; 10] = [
     },
     Rule {
         id: "host-disk",
-        version: 3,
+        version: 4,
         default_class: Class::Notice,
         page_allowed: true,
         response_class: ResponseClass::Attention,
@@ -257,7 +264,7 @@ pub const RULES: [Rule; 10] = [
     },
     Rule {
         id: "service-down",
-        version: 1,
+        version: 2,
         default_class: Class::Page,
         page_allowed: true,
         response_class: ResponseClass::Page,
@@ -278,7 +285,7 @@ pub const RULES: [Rule; 10] = [
     },
     Rule {
         id: "memory-pressure",
-        version: 1,
+        version: 2,
         default_class: Class::Notice,
         page_allowed: false,
         response_class: ResponseClass::Attention,
@@ -295,6 +302,27 @@ pub const RULES: [Rule; 10] = [
         runbook_document: MONITOR,
         operator_response: "Check PSI (/proc/pressure/memory) and the largest resident processes; this is stall pressure, not memory used.",
         condition: "NQ's current nq.host_memory evaluation reports memory_pressure_stall present.",
+        disabled: None,
+    },
+    Rule {
+        id: "io-pressure",
+        version: 2,
+        default_class: Class::Notice,
+        page_allowed: false,
+        response_class: ResponseClass::Attention,
+        operator_action: "",
+        escalation_reason: "",
+        response_policy: ResponsePolicy::ObserveOnly,
+        severity: "warning",
+        component: Some("host_posture"),
+        input: InputKind::NqStatus,
+        threshold_meaning: ThresholdMeaning::Persistence,
+        default_threshold_seconds: 600,
+        fixed_persistence_seconds: 0,
+        runbook_anchor: "io-pressure",
+        runbook_document: MONITOR,
+        operator_response: "Check PSI (/proc/pressure/io), the SQLite write-ahead logs under /var/lib and the processes in D state; this is full-stall share, not throughput.",
+        condition: "NQ's current nq.host_io evaluation reports io_pressure_stall present.",
         disabled: None,
     },
     Rule {
@@ -340,8 +368,74 @@ pub const RULES: [Rule; 10] = [
         disabled: None,
     },
     Rule {
-        id: "evaluator-input-unavailable",
+        id: "service-not-doing-its-job",
         version: 1,
+        default_class: Class::Notice,
+        page_allowed: false,
+        response_class: ResponseClass::Attention,
+        operator_action: "",
+        escalation_reason: "",
+        response_policy: ResponsePolicy::ObserveOnly,
+        severity: "warning",
+        component: Some("service"),
+        input: InputKind::Estate,
+        threshold_meaning: ThresholdMeaning::Persistence,
+        default_threshold_seconds: 600,
+        fixed_persistence_seconds: 0,
+        runbook_anchor: "service-not-doing-its-job",
+        runbook_document: MONITOR,
+        operator_response: "Read the service's row in the estate dashboard or /var/lib/constellation-estate/estate.json: DOWN names the unit or container; DEGRADED names the required concerns of the project's own status contract that are not present.",
+        condition: "An estate service is down, or running but a required concern of its own status contract is not present.",
+        disabled: None,
+    },
+    Rule {
+        id: "remediation-journal-critical",
+        version: 1,
+        default_class: Class::Page,
+        page_allowed: true,
+        response_class: ResponseClass::Page,
+        operator_action: "Take sealed journal segments of the remediation consumer into custody, oldest first, as its segment custody procedure says; one more seal and it refuses every pass.",
+        escalation_reason: "15 or more sealed journal segments for more than 600 s: the consumer refuses at 16, and then bounded remediation stops until someone acts.",
+        response_policy: ResponsePolicy::ObserveOnly,
+        severity: "critical",
+        component: Some("service"),
+        input: InputKind::Estate,
+        threshold_meaning: ThresholdMeaning::Persistence,
+        default_threshold_seconds: 600,
+        fixed_persistence_seconds: 0,
+        runbook_anchor: "remediation-journal-critical",
+        runbook_document: MONITOR,
+        operator_response: "Follow the remediation consumer's segment custody procedure (packaging/remediation/README.md, Segment custody and retention): verify each sealed segment against its sidecar and move it out of the state directory, oldest first.",
+        condition: "The estate row of service remediation-consumer carries its required concern remediation.journal.generations-critical ABSENT: 15 or more sealed journal segments, one below the consumer's refusal at 16.",
+        disabled: None,
+    },
+    Rule {
+        id: "metric-alert-firing",
+        version: 1,
+        default_class: Class::Notice,
+        page_allowed: false,
+        response_class: ResponseClass::Attention,
+        operator_action: "",
+        escalation_reason: "",
+        response_policy: ResponsePolicy::ObserveOnly,
+        severity: "warning",
+        // The NQ v2 contract's closed component set has no "metrics"; the
+        // alerts this input is for describe the host, and the rule's
+        // reference carries the alert's own labels (area, site, instance).
+        component: Some("host_posture"),
+        input: InputKind::MetricAlerts,
+        threshold_meaning: ThresholdMeaning::Persistence,
+        default_threshold_seconds: 60,
+        fixed_persistence_seconds: 0,
+        runbook_anchor: "metric-alert-firing",
+        runbook_document: MONITOR,
+        operator_response: "Open the alert in vmalert (the rule's `runbook` label names the Cartography RUNBOOKS.md anchor): the notice carries the alert's own summary per instance. A firing metric alert is an observation, not qualified evidence; inspect the host before acting.",
+        condition: "A vmalert alerting rule labelled attention=\"true\" is firing (vmalert's own `for` hold has elapsed) on at least one instance.",
+        disabled: None,
+    },
+    Rule {
+        id: "evaluator-input-unavailable",
+        version: 3,
         default_class: Class::Notice,
         page_allowed: false,
         response_class: ResponseClass::Attention,
@@ -356,8 +450,8 @@ pub const RULES: [Rule; 10] = [
         fixed_persistence_seconds: 0,
         runbook_anchor: "evaluator-input-unavailable",
         runbook_document: MONITOR,
-        operator_response: "Read report.json for the input's error; fix permissions, paths or the producing timer. Rules fed by the input hold their state meanwhile.",
-        condition: "A configured input cannot be read, or its content is not current.",
+        operator_response: "Read report.json for the input's error; fix permissions, paths or the producing timer. Rules fed by the input hold their state meanwhile. A rejected definition (rejected_rules) is fixed in its rule file; the input's other definitions are evaluated meanwhile.",
+        condition: "A configured input cannot be read, or its content is not current, or admission refused one of its definitions.",
         disabled: None,
     },
     Rule {
@@ -409,8 +503,11 @@ pub fn rule(id: &str) -> Option<&'static Rule> {
     RULES.iter().find(|rule| rule.id == id)
 }
 
-/// The rule anchors NQ 0.2.1 accepts in a v2 (`PagerDuty`) intent.
-pub const NQ_V2_RULES: [&str; 17] = [
+/// The rule anchors NQ accepts in a v2 (`PagerDuty`) intent: NQ 0.2.1's 17
+/// Cartography anchors, and `remediation-journal-critical`, which NQ must
+/// carry in its closed anchor set before that page can be delivered (NQ
+/// refuses a v2 submission naming any other rule).
+pub const NQ_V2_RULES: [&str; 18] = [
     "nq-no-fresh-acquisition",
     "host-posture-unknown",
     "nightshift-recurrence-missing",
@@ -428,6 +525,7 @@ pub const NQ_V2_RULES: [&str; 17] = [
     "docket-reconciliation-lag",
     "ag-repeated-refusals",
     "build-identity",
+    "remediation-journal-critical",
 ];
 
 /// The closed v2 component set.
@@ -479,6 +577,7 @@ mod tests {
                 "nq-no-fresh-acquisition",
                 "service-down",
                 "nightshift-recurrence-missing",
+                "remediation-journal-critical",
                 "docket-unsettled",
                 "ag-executor-unavailable",
             ]

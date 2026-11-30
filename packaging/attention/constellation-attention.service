@@ -25,9 +25,9 @@ StateDirectoryMode=0700
 # reads it; the evaluator passes its environment to the nq child and never
 # reads, stores or prints the values.
 EnvironmentFile=-/etc/constellation-attention/nq-routes.env
-ExecStart=/usr/bin/constellation-attention evaluate --config /etc/constellation-attention/attention.toml
-# Exit 3 (an input not current, or a delivery not accepted) is left as a
-# failure so it shows in `systemctl --failed` without a recursive notice.
+ExecStart=/usr/bin/constellation-attention evaluate --config /etc/constellation-attention/attention.toml --service-exit
+# A completed input-only fault is degraded in report.json and the journal.
+# Delivery and evaluator failures remain visible in systemctl --failed.
 # Every child a pass runs is bounded by command_timeout_seconds (T, 90 s by
 # default): the command inputs (I: an nq_status command plus each saved-check
 # command) and one nq call per submission (S). Budget:
@@ -76,7 +76,7 @@ ReadOnlyPaths=-/etc/constellation-attention -/etc/nq
 #   ReadWritePaths=/var/lib/nq-ops-attention-test-inbox
 # An [inputs.nq_status] path= file must be readable by nq and outside
 # ProtectHome paths: /root and /home are invisible to this unit.
-ReadWritePaths=/var/lib/constellation-attention /var/lib/nq-ops
+ReadWritePaths=/var/lib/constellation-attention -/var/lib/nq-ops
 ReadWritePaths=-/var/lib/nq
 ReadWritePaths=-/var/lib/constellation-nightshift-observation
 LimitCORE=0
