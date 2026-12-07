@@ -1,0 +1,19 @@
+[Unit]
+Description=Constellation metric alerts collector (vmalert's loaded rules and their state)
+Documentation=file:///usr/share/doc/constellation-attention/ATTENTION.md
+After=network.target
+
+[Service]
+Type=oneshot
+# Unprivileged: one HTTP read of vmalert's rules API on this host, one JSON document.
+# A static system user, not DynamicUser: DynamicUser's StateDirectory lives under /var/lib/private (0700), which
+# the evaluator's nq account cannot traverse. Create it once: useradd --system --no-create-home constellation-metrics
+# Use the producer's default local endpoint. Set any site override in deployment configuration.
+# --declared points at the deployment repository's declared-vmalert-policy.json where one is deployed.
+User=constellation-metrics
+Group=constellation-metrics
+ExecStart=/usr/bin/python3 -I /usr/local/lib/constellation-estate/metric-alerts-collect.py --site %H --out /var/lib/constellation-metric-alerts/metric-alerts.json
+StateDirectory=constellation-metric-alerts
+StateDirectoryMode=0755
+TimeoutStartSec=60
+Nice=10

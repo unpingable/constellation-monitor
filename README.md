@@ -16,10 +16,9 @@ named consumer may still rely on current evidence. Pulse is the hosted
 subsystem that carries the repository's bounded observation, custody,
 freshness, replay, and qualification records.
 
-This is an experimental public component of Constellation. The canonical
-source is [unpingable/constellation-monitor](https://github.com/unpingable/constellation-monitor).
-Existing crate, executable, service, filesystem, database, and protocol
-identities retain their current names for compatibility.
+This is an experimental public component of Constellation. Existing crate,
+executable, service, filesystem, database, and protocol identities retain
+their current names for compatibility.
 
 The project asks one bounded question:
 
@@ -29,6 +28,21 @@ The project asks one bounded question:
 It detects when the available evidence no longer supports that reliance and
 may emit a bounded request for a predeclared deeper diagnostic. It does not
 establish global truth and cannot authorize repair.
+
+## Source and deployment
+
+- `unpingable/constellation-monitor` is the canonical public product source
+  for Monitor and Pulse. The Monitor integration steward reviews changes and
+  integrates them into `dev/operator-beta` after the public workspace checks.
+- `unpingable/constellation-monitor-private-history` preserves development
+  history and private material. Direct product development to the public line.
+- Bring accepted private fixes to `dev/operator-beta` by curated source port
+  and record the correspondence between source revisions, file digests and
+  the resulting public change.
+- The deployment owner controls rollout and maintains deployed artifact
+  pins in the deployment registry.
+
+See the [public source-cut policy](PUBLIC_RELEASE.md) and [workspace checks](AGENTS.md).
 
 ## Install and verify
 

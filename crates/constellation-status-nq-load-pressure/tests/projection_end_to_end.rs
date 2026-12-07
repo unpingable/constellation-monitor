@@ -266,13 +266,15 @@ fn repeated_live_queries_get_new_anchors_but_do_not_extend_the_source_deadline()
     let verified = harness.verified(&mut coproducer);
     let consumer = harness.profile.consumer();
     let policy = condition_policy(harness.selector(), true);
-    let source_deadline = harness
+    let source_certificate = harness
         .reactor
         .snapshot()
         .certificates
         .into_iter()
         .find(|certificate| certificate.consumer == consumer)
-        .and_then(|certificate| certificate.earliest_support_expiry_monotonic_ms)
+        .expect("source certificate");
+    let source_deadline = source_certificate
+        .earliest_support_expiry_monotonic_ms
         .expect("source deadline");
     let first = admit_live(
         &verified,
@@ -283,7 +285,6 @@ fn repeated_live_queries_get_new_anchors_but_do_not_extend_the_source_deadline()
         FRAME_VALIDITY_MS,
     )
     .expect("live");
-    std::thread::sleep(Duration::from_millis(5));
     let second = admit_live(
         &verified,
         &policy,
@@ -294,18 +295,37 @@ fn repeated_live_queries_get_new_anchors_but_do_not_extend_the_source_deadline()
     )
     .expect("a repeated query is a new measurement, not a refresh");
     let now = std::time::Instant::now();
-    let first_remaining = first.usable_remaining_ms_at(now).unwrap_or(0);
-    let second_remaining = second.usable_remaining_ms_at(now).unwrap_or(0);
-    assert!(second_remaining <= first_remaining + 1);
-    let deadline_after_queries = harness
+    // Independent queries deduct their own elapsed time. A quicker later
+    // query may be less pessimistic, so its local remainder need not be below
+    // the earlier query's. Each interval must still be positive and bounded;
+    // neither query may change the exact source certificate or its expiry.
+    let future = now + Duration::from_millis(FRAME_VALIDITY_MS + 1);
+    for live in [&first, &second] {
+        assert_eq!(
+            live.certificate_id(),
+            source_certificate.certificate_id.as_str()
+        );
+        let remaining = live
+            .usable_remaining_ms_at(now)
+            .expect("positive live interval");
+        assert!(remaining > 0 && remaining <= FRAME_VALIDITY_MS);
+        assert_eq!(live.usable_remaining_ms_at(future), None);
+    }
+    let certificate_after_queries = harness
         .reactor
         .snapshot()
         .certificates
         .into_iter()
         .find(|certificate| certificate.consumer == consumer)
-        .and_then(|certificate| certificate.earliest_support_expiry_monotonic_ms)
-        .expect("source deadline after queries");
-    assert_eq!(deadline_after_queries, source_deadline);
+        .expect("source certificate after queries");
+    assert_eq!(
+        certificate_after_queries.certificate_id,
+        source_certificate.certificate_id
+    );
+    assert_eq!(
+        certificate_after_queries.earliest_support_expiry_monotonic_ms,
+        Some(source_deadline)
+    );
     // Each call performs a fresh live query and therefore gets a new
     // process-local anchor. The adapter exposes no API that accepts a retained
     // response, and neither query moves Pulse's source-owned deadline.

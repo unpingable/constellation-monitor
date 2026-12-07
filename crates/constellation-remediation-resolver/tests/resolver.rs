@@ -548,7 +548,11 @@ fn active_claim_prints_its_own_basis_and_unknown_claims_refuse() {
 
     let mut harness = Harness::new();
     harness.extra = vec!["--claim".into(), "recovered".into()];
-    assert!(harness.refuse().contains("--claim must be"));
+    // Argument parsing refuses before the resolver reads stdin.
+    let refused = harness.run_with(b"");
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--claim must be"));
     assert!(harness.calls().is_empty());
 }
 

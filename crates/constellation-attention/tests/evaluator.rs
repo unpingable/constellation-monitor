@@ -6160,7 +6160,8 @@ fn an_overflowing_site_keeps_the_rule_on_other_sites() {
 fn metric_service_attribution_requires_matching_structured_evidence() {
     let mut harness = metric_alerts_harness();
     harness.raw("sites = [\"reference\", \"oom\"]\n");
-    let queue = "constellation:reference:service:metric-alert-firing:queue-oom.reference.queue.service.oom";
+    let queue =
+        "constellation:reference:service:metric-alert-firing:queue-oom.reference.queue.service.oom";
     let worker = "constellation:reference:service:metric-alert-firing:worker-restarts.reference.worker.service.rst";
     let host = "constellation:reference:host_posture:metric-alert-firing:host-oom-kill.reference";
     let write = |at, mixed, conflicting_target| {

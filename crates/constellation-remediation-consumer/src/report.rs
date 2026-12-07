@@ -3,6 +3,7 @@
 //! worth a fresh look. The report is a trigger, never evidence: the
 //! precondition is re-established by the resolver before anything is asked.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -15,6 +16,43 @@ pub const POLICY: &str = "auto_remediate_then_page";
 /// A report stamped further than this in the future is not trusted.
 const FUTURE_SKEW_SECONDS: i64 = 5;
 
+/// Effective definition observed when a remediation episode opens. This is
+/// provenance only, never standing or an additional execution prerequisite.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleRevision {
+    pub rule: String,
+    pub version: u32,
+    pub attention_policy_digest: String,
+}
+
+fn revision(report: &Value) -> Option<RuleRevision> {
+    let digest = report.get("attention_policy_digest")?.as_str()?;
+    let hex = digest.strip_prefix("sha256:")?;
+    if hex.len() != 64
+        || !hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let mut rules = report
+        .get("rules")?
+        .as_array()?
+        .iter()
+        .filter(|r| r.get("id").and_then(Value::as_str) == Some(RULE));
+    let rule = rules.next()?;
+    if rules.next().is_some() {
+        return None;
+    }
+    let version = u32::try_from(rule.get("version")?.as_u64()?).ok()?;
+    (version > 0).then(|| RuleRevision {
+        rule: RULE.to_owned(),
+        version,
+        attention_policy_digest: digest.to_owned(),
+    })
+}
+
 /// The condition episode a pass may act on.
 #[derive(Clone, Debug)]
 pub struct Candidate {
@@ -23,6 +61,7 @@ pub struct Candidate {
     pub window_until: i64,
     pub page_deferred: bool,
     pub evaluated_at: String,
+    pub rule_revision: Option<RuleRevision>,
     /// The selected report fields a model decider may see, verbatim.
     pub projection: Value,
     /// The condition's `summary`, if any: untrusted narration, never an
@@ -43,6 +82,66 @@ pub enum Selection {
 fn abstain(reason: &'static str, detail: Value) -> Selection {
     Selection::Abstain { reason, detail }
 }
+
+/// An abstention that means the pass had nothing to check further: a fresh
+/// report, every NQ input `ok`, and the enrolled condition's observation
+/// `clear` (the evaluator's current qualified state says it does not hold).
+/// Every other abstention is not idle: an unreadable, malformed or stale
+/// report, an NQ input not `ok` (inputs not read), an `unknown` or `removed`
+/// observation, a missing condition (the evaluator reports clear conditions
+/// explicitly, so absence means it is not watching), an enrolment or policy
+/// mismatch, a condition present but not (or no longer) held for remediation,
+/// and every abstention after selection.
+#[must_use]
+pub fn idle(reason: &str, detail: &Value) -> bool {
+    reason == "observation_not_present"
+        && detail.get("observation").and_then(Value::as_str) == Some("clear")
+}
+
+/// Detail keys that vary from pass to pass without a change of cause.
+const TIME_VARYING: [&str; 3] = ["age_seconds", "remaining_seconds", "report_evaluated_at"];
+
+fn strip_time_varying(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for key in TIME_VARYING {
+                map.remove(key);
+            }
+            map.values_mut().for_each(strip_time_varying);
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_time_varying),
+        _ => {}
+    }
+}
+
+/// The part of an abstention's detail that identifies its cause, for
+/// deciding whether a pass repeats the previous one: the whole detail without
+/// `age_seconds` (`report_stale`), `remaining_seconds` (`window_too_short`)
+/// and `report_evaluated_at` (the candidate of `episode_already_attempted` and
+/// `attempt_within_previous_window`), at any depth; for `nq_input_not_ok` the
+/// failing inputs (`label`, `status`) are compared as a set. Everything else
+/// is kept: the report path and error of `report_unreadable`, the offending
+/// field of `report_malformed`, the stale report's own `evaluated_at`, and the
+/// condition fields (observation, first seen, window end, page held).
+#[must_use]
+pub fn abstention_key(reason: &str, detail: &Value) -> Value {
+    let mut key = detail.clone();
+    strip_time_varying(&mut key);
+    if reason == "nq_input_not_ok"
+        && let Some(Value::Array(failing)) = key.get_mut("not_ok")
+    {
+        failing.sort_by_key(Value::to_string);
+    }
+    key
+}
+
+/// Abstentions that mean the consumer could not read its inputs.
+pub const INPUT_FAILURES: [&str; 4] = [
+    "nq_input_not_ok",
+    "report_unreadable",
+    "report_malformed",
+    "report_stale",
+];
 
 fn parse_time(text: &str) -> Option<i64> {
     OffsetDateTime::parse(text, &Rfc3339)
@@ -183,6 +282,7 @@ pub fn select_with_margin(config: &Config, report: &Value, now: i64, margin: i64
         window_until,
         page_deferred: true,
         evaluated_at,
+        rule_revision: revision(report),
         projection,
         narration,
     })

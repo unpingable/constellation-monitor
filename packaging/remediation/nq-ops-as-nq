@@ -2,8 +2,45 @@
 # Run /usr/bin/nq as nq:nq with nqd's four-capability ceiling and sandbox,
 # writable only to the NQ ops store (/var/lib/nq-ops, /run/nq-ops), exactly
 # as NQ's OPERATIONS.md `nq_helper_command` does for /var/lib/nq. Root only.
-# Consumers use it for writable initialization, maintenance and collection.
-# Match packaged nqd.service: LimitFSIZE=1G, MemoryMax=2G, MemorySwapMax=0.
+# The consumer uses it for `nq --config /etc/nq/nqd-ops.toml collect INSTANCE`.
+# Copy this host's finite memory/file limits at maintenance admission. Other
+# overrides must preserve this wrapper's existing 200% CPU/no-swap profile.
+# A later service policy change does not change a previously launched job;
+# finish maintenance before changing the service's resource policy.
+refuse() {
+  printf '%s\n' "nq-ops-as-nq: $*" >&2
+  exit 2
+}
+limits=$(LC_ALL=C /usr/bin/systemctl show nqd-ops.service \
+  --property=LoadState --property=MemoryMax --property=MemorySwapMax \
+  --property=CPUQuotaPerSecUSec --property=LimitFSIZE --property=LimitFSIZESoft) || refuse "cannot read nqd-ops.service limits"
+seen=' '
+load_state= memory_max= memory_swap_max= cpu_quota= file_size_max= file_size_soft=
+while IFS= read -r property; do
+  name=${property%%=*}
+  value=${property#*=}
+  case "$seen" in *" $name "*) refuse "duplicate service property";; esac
+  seen="$seen$name "
+  case "$name" in
+    LoadState) load_state=$value;;
+    MemoryMax) memory_max=$value;;
+    MemorySwapMax) memory_swap_max=$value;;
+    CPUQuotaPerSecUSec) cpu_quota=$value;;
+    LimitFSIZE) file_size_max=$value;;
+    LimitFSIZESoft) file_size_soft=$value;;
+    *) refuse "unknown service property";;
+  esac
+done <<EOF
+$limits
+EOF
+[ "$load_state" = loaded ] || refuse "nqd-ops.service is not loaded"
+[ "$memory_swap_max" = 0 ] && [ "$cpu_quota" = 2s ] || refuse "requires nqd-ops.service no-swap and 200% CPU profile"
+case "$memory_max" in ''|0*|*[!0-9]*) refuse "MemoryMax must be a positive finite byte limit";; esac
+case "$file_size_max" in ''|0*|*[!0-9]*) refuse "LimitFSIZE must be a positive finite byte limit";; esac
+[ "$file_size_soft" = "$file_size_max" ] || refuse "requires equal soft and hard file-size limits"
+# Exclude the unsigned infinity sentinel and values beyond the signed finite
+# range; actual SQLite files and service memory are far below this bound.
+[ "${#memory_max}" -le 18 ] && [ "${#file_size_max}" -le 18 ] || refuse "service resource limit is not supported"
 exec /usr/bin/systemd-run --quiet --wait --pipe --collect \
   --property=User=nq --property=Group=nq --property=UMask=0077 \
   --property=NoNewPrivileges=yes --property=PrivateTmp=yes \
@@ -20,6 +57,7 @@ exec /usr/bin/systemd-run --quiet --wait --pipe --collect \
   '--property=ReadWritePaths=/var/lib/nq-ops /run/nq-ops' \
   '--property=CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_KILL' \
   '--property=AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_KILL' \
-  --property=LimitNOFILE=4096 --property=LimitFSIZE=1G --property=LimitCORE=0 --property=TasksMax=256 \
-  --property=MemoryMax=2G --property=MemorySwapMax=0 \
+  --property=LimitNOFILE=4096 --property=LimitCORE=0 --property=TasksMax=256 \
+  --property=MemoryMax="$memory_max" --property=MemorySwapMax=0 \
+  --property=CPUQuota=200% --property=LimitFSIZE="$file_size_max" \
   -- /usr/bin/nq "$@"

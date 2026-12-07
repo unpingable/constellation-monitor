@@ -16,7 +16,8 @@ fresh observation decides recovery. No model credential or budget ships. See
 `model-decider.conf` for the optional service override, not default activation.
 
 Use `constellation-remediation-consumer --version` and `--check-config` with the
-existing owner-selected config. Inspect its journal, exact AG/Docket outcome
-and current observation. Stop `constellation-remediation-consumer.timer` and
+existing owner-selected config. Use `--status` with the same config for
+last-pass and journal capacity observations. Inspect its journal, exact
+AG/Docket outcome and current observation. Stop `constellation-remediation-consumer.timer` and
 `.service` before upgrade/removal. Preserve state/grants and reconcile pending
 attempts; retries and restarts cannot widen or renew authority.

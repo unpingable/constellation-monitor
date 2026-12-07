@@ -17,6 +17,73 @@ exactly that unit), decided deterministically. The package carries:
 Installation is inert: no configuration, AG profile, catalog, plans, keys,
 Docket trust or grant, and the timer is neither enabled nor started.
 
+## Consumer cadence and status
+
+The shipped timer starts 60 seconds after boot and waits 10 seconds after
+the service becomes inactive before scheduling the next pass, with 1-second
+accuracy. The consumer still enforces its configured window margin.
+
+`constellation-remediation-consumer --config PATH --status` emits
+`project.ops.status/v1` for the estate collector. It reads the state
+directory without creating it, taking the pass lock, or running a pass.
+The five required concerns report pass freshness and success, journal
+headroom and critical usage, and input health. Pass observations expire
+after 120 seconds. Input health describes the report selection in the last
+pass and is not applicable when that pass did not read the report.
+`--check-config` reports the journal byte and generation bounds and the
+sealed segment count without creating or locking state.
+
+The consumer also supports `--build-info`, which reports the compile-time
+source and build declarations when supplied by the builder. The package
+version continues to use the first version field from `--version`.
+
+## Journal capacity and custody
+
+Each journal generation has a 64 MiB ceiling. The consumer seals a journal
+at open when less than 1 MiB remains, or before an append crossing the
+ceiling when the journal is at least half full. When the journal is under
+half full, an oversized record is refused. The consumer hard-links the
+predecessor, writes an integrity sidecar, and atomically replaces the live
+journal. The new journal starts with a `journal_sealed` record naming and
+digesting the predecessor. If the live file still shares an inode with a
+sealed segment, the next writer finishes the same seal before appending.
+Sealing preserves episode state and dispatch fences.
+
+There are at most 16 sealed segments. Status indicates custody is due at
+12 and critical at 15. When a seal is due at open and all 16 slots are
+occupied, the consumer refuses before running external commands. The
+consumer never removes sealed segments. For operator custody, verify the
+length and SHA-256 in the sidecar against the segment and copy both as a
+pair. A segment with a link count above one still shares the live inode
+and must remain for recovery. Verify the copy before removing the original
+pair, and serialize removal with the consumer lock. Keep the journal chain
+and the existing state and episode records intact.
+
+An opening journal record can bind an episode to the rule revision and
+policy digest in its opening report. The incident reader has one 16 MiB
+budget covering the live journal tail and then the newest sealed tails.
+It only attaches an opening revision whose episode, condition and
+first-seen identities match. Missing, invalid and conflicting records
+leave the revision unknown.
+
+## Idle passes and repeated abstentions
+
+A fresh report that explicitly clears the enrolled condition allows an
+idle pass when there is no open episode or settlement to recover. It
+runs no external command and appends no per-pass journal records. For
+pre-command abstentions with the same normalized reason and detail, the
+first pass is journaled and consecutive repeats are coalesced. Summary
+records cover pending idle or repeat counts at most hourly and when the
+streak ends. Episode work and abstentions reached after a command are
+journaled in full.
+
+After acquiring the lock a pass atomically replaces `last-pass.json`
+with its result or fault, freshness, streak and resource observations.
+It trusts a previous streak only when that record is at most 60 seconds
+old, is not future-dated, and matches the live journal length. A length
+mismatch discards the old streak. A clock gap closes pending summary
+windows and starts fresh. The journal remains the durable history.
+
 ## Model decider (v2, opt-in)
 
 `--decider model` (cartography `architecture/agentic-remediation-v2/DESIGN.md`
@@ -210,24 +277,26 @@ recency bound. The subsequent 05:37:09.693Z evaluation expired testimony
 observed at 05:36:09.654Z (age 60.039 seconds). The earlier inferred
 future-sample diagnosis used the wrong recency bound and is withdrawn.
 
-## Fixed NQ operation envelope
+## NQ maintenance resource context
 
-`nq-ops-as-nq` carries `LimitFSIZE=1G`, `MemoryMax=2G` and
-`MemorySwapMax=0`, matching the current packaged NQ `nqd.service`
-(source correspondence: NQ commit `605d9d61b3f281e70c23e7ccdc3cc0a38a4fcf8e`,
-`packaging/systemd/nqd.service`). These are fixed package controls, not
-configuration-selected limits. Writable initialization must use this wrapper
-so the persisted NQ capacity envelope observes the same file limit as later
-operations and the daemon. NQ's automatic envelope derives from actual
-filesystem capacity and the effective per-file limit at initialization;
-reopen uses the persisted envelope and refuses incompatible limits rather
-than silently resizing it. A 1 GiB per-file limit is not a 1 GiB aggregate
-store allowance, and 2 GiB MemoryMax is a runtime ceiling, not a promise that
-all retained workloads fit in memory. Package controls and actual runtime
-correspondence require separate installed qualification.
+`nq-ops-as-nq` reads the loaded `nqd-ops.service` before starting its
+transient unit. The wrapper copies finite positive `MemoryMax` and
+`LimitFSIZE` byte limits and requires equal soft and hard file-size limits.
+The service must already use the 200% CPU and no-swap profile. A failed
+query, invalid property set or unsupported limit refuses before NQ starts.
 
-Focused wrapper source check (does not launch systemd or NQ):
+Use the wrapper for writable initialization so that NQ persists a capacity
+envelope compatible with the daemon and subsequent maintenance. NQ derives
+this envelope from the filesystem and the effective per-file limit at
+initialization. Reopening with incompatible limits refuses. The per-file
+limit and process memory ceiling do not describe aggregate store capacity.
+The wrapper takes its limits at admission, so finish outstanding maintenance
+before changing the service's resource policy. Installed qualification must
+verify the actual service and child limits.
+
+The source and fixture checks cover the sandbox, argument forwarding,
+resource limits and refusal cases with substituted manager and launcher paths.
 
 ```sh
-python3 packaging/remediation/test_nq_ops_wrapper.py
+python3 -B -m unittest discover -s packaging/remediation -p 'test_nq_ops_*.py'
 ```

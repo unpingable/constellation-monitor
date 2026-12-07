@@ -1,5 +1,5 @@
 """Collector tests: declared contracts must be acquired, coverage includes timers and contracts."""
-import importlib.util, json, os, pathlib, sys
+import importlib.util, json, os, pathlib, sys, threading, time
 
 HERE = pathlib.Path(__file__).parent
 spec = importlib.util.spec_from_file_location("collect", HERE / "constellation-estate-collect.py")
@@ -261,3 +261,288 @@ def test_an_observation_past_its_own_validity_is_stale_even_when_the_producer_sa
     assert by["a.fresh"]["state"] == "PRESENT" and by["a.nodate"]["state"] == "PRESENT"
     assert by["a.old"]["state"] == "STALE" and "exceeds its 60s validity" in by["a.old"]["reason"]
     assert by["a.old"]["observed_at"] == "2020-01-01T00:00:00Z"
+
+
+def test_declared_file_probes_emit_geometry_and_age_without_sqlite_sidecars(tmp_path):
+    import sqlite3
+    db = tmp_path / "store.sqlite"
+    connection = sqlite3.connect(db)
+    connection.execute("CREATE TABLE records (x TEXT)")
+    connection.commit()
+    connection.close()
+    wal = tmp_path / "store.sqlite-wal"
+    wal.write_bytes(b"wal fixture")
+    output = tmp_path / "output.json"; output.write_text("{}")
+    backup = tmp_path / "backup.sqlite"; backup.write_bytes(b"backup")
+    before = set(tmp_path.iterdir())
+    reg = {"services": [{"name": "demo", "runtime": {"systemd": "demo.service"}, "probes": {
+        "stores": [{"name": "main", "path": str(db)}],
+        "outputs": [{"name": "report", "path": str(output)}],
+        "backups": [{"name": "daily", "path": str(backup)}]}}]}
+    specs = c.probe_specs(reg)
+    entries = c.collect_probes(specs, str(tmp_path / "state.json"), 2)
+    metrics = c.render_probes(specs, entries)
+    assert 'service_store_bytes{service="demo",store="main"} ' in metrics
+    assert 'service_store_wal_bytes{service="demo",store="main"} 11' in metrics
+    assert 'service_store_freelist_pages{service="demo",store="main"} 0' in metrics
+    assert 'service_filesystem_avail_bytes{service="demo",store="main"} ' in metrics
+    assert 'service_filesystem_avail_inodes{service="demo",store="main"} ' in metrics
+    assert 'service_output_age_seconds{service="demo",output="report"} ' in metrics
+    assert 'service_backup_created_timestamp_seconds{service="demo",backup="daily"} ' in metrics
+    assert set(tmp_path.iterdir()) - before == {tmp_path / "state.json"}
+    assert not (tmp_path / "store.sqlite-shm").exists()
+
+
+def test_hung_file_probe_does_not_delay_other_probe_or_clear_missing(tmp_path, monkeypatch):
+    blocked = tmp_path / "blocked.sqlite"
+    os.mkfifo(blocked)
+    good = tmp_path / "good.json"; good.write_text("good")
+    missing = tmp_path / "missing.json"
+    specs = [("demo", "store", "blocked", str(blocked), "sqlite"),
+             ("demo", "output", "good", str(good), "output_mtime"),
+             ("demo", "output", "missing", str(missing), "output_mtime")]
+    healthy_finished = threading.Event()
+    collect_one_probe = c.collect_one_probe
+
+    def collect_with_separate_allowances(spec, timeout):
+        if spec == specs[0]:
+            try:
+                return collect_one_probe(spec, 0.25)
+            finally:
+                # Require healthy work before this worker completes.
+                assert healthy_finished.wait(timeout), "healthy probe did not finish concurrently"
+        values = collect_one_probe(spec, timeout)
+        if spec == specs[1]:
+            healthy_finished.set()
+        return values
+
+    monkeypatch.setattr(c, "collect_one_probe", collect_with_separate_allowances)
+    started = time.monotonic()
+    entries = c.collect_probes(specs, str(tmp_path / "state.json"), 2, workers=3)
+    assert time.monotonic() - started < 3
+    assert entries[c.probe_key(specs[0])]["success"] is False
+    assert entries[c.probe_key(specs[0])]["error"].startswith("TimeoutExpired:")
+    assert entries[c.probe_key(specs[1])]["success"] is True
+    assert entries[c.probe_key(specs[2])]["success"] is False
+    metrics = c.render_probes(specs, entries)
+    assert 'service_probe_success{service="demo",output="good",probe="output_mtime"} 1' in metrics
+    assert 'service_probe_success{service="demo",output="missing",probe="output_mtime"} 0' in metrics
+    assert 'service_output_age_seconds{service="demo",output="missing"}' not in metrics
+
+
+def test_slow_probe_retains_observation_time_then_reports_failure(tmp_path):
+    import sqlite3
+    db = tmp_path / "store.sqlite"
+    cx = sqlite3.connect(db); cx.execute("CREATE TABLE x (v)"); cx.close()
+    spec = ("demo", "store", "main", str(db), "sqlite")
+    state = str(tmp_path / "state.json")
+    first = c.collect_probes([spec], state, 2, slow_seconds=600)
+    observed = first[c.probe_key(spec)]["observed_at"]
+    db.unlink()
+    skipped = c.collect_probes([spec], state, 2, slow_seconds=600)
+    assert skipped[c.probe_key(spec)]["observed_at"] == observed
+    assert 'service_probe_observed_timestamp_seconds{service="demo",store="main",probe="sqlite"} ' in c.render_probes([spec], skipped)
+    due = c.collect_probes([spec], state, 2, slow_seconds=0)
+    assert due[c.probe_key(spec)]["success"] is False
+    assert due[c.probe_key(spec)]["observed_at"] == observed
+    assert 'service_store_bytes{service="demo",store="main"}' not in c.render_probes([spec], due)
+
+
+def test_command_output_capture_is_bounded_while_draining_both_pipes():
+    code = "import os; os.write(1,b'x'*2000000); os.write(2,b'y'*2000000+b'end')"
+    rc, out, err = c.run([sys.executable, "-c", code], 4, limit=128)
+    assert rc == 0 and out == b"x" * 128 and len(err) == 2000 and err.endswith("end")
+
+
+def test_filesystem_probe_uses_declared_path(monkeypatch):
+    class Stat:
+        f_bavail = 2
+        f_frsize = 4096
+        f_favail = 3
+    seen = []
+    monkeypatch.setattr(c.os, "statvfs", lambda path: (seen.append(path), Stat())[1])
+    assert c.probe_worker("filesystem", "/a/link-to-store") == {
+        "filesystem_avail_bytes": 8192, "filesystem_avail_inodes": 3}
+    assert seen == ["/a/link-to-store"]
+
+
+def test_main_publishes_probes_before_concurrent_service_checks(tmp_path, monkeypatch):
+    import threading
+    output = tmp_path / "output.json"; output.write_text("{}")
+    textfiles = tmp_path / "textfiles"; textfiles.mkdir()
+    report = tmp_path / "estate.json"
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({"schema": "constellation.estate_registry/v1", "services": [
+        {"name": name, "runtime": {"systemd": name + ".service"},
+         "probes": {"outputs": [{"name": "report", "path": str(output)}]}}
+        for name in ("one", "two")]}))
+    barrier = threading.Barrier(2)
+
+    def evaluate(svc, timeout):
+        assert 'service_output_age_seconds{service="one",output="report"}' in (textfiles / "constellation-estate.prom").read_text()
+        barrier.wait(timeout=2)
+        return {"name": svc["name"], "verdict": "OK", "reason": "fixture", "concerns": []}
+
+    monkeypatch.setattr(c, "evaluate", evaluate)
+    monkeypatch.setattr(c, "coverage", lambda *args: [])
+    assert c.main(["--registry", str(registry), "--output", str(report),
+                   "--textfile-dir", str(textfiles)]) == 0
+    assert [s["name"] for s in json.loads(report.read_text())["services"][:2]] == ["one", "two"]
+    registry.write_text(json.dumps({"schema": "constellation.estate_registry/v1", "services": []}))
+    assert c.main(["--registry", str(registry), "--output", str(report),
+                   "--textfile-dir", str(textfiles)]) == 0
+    assert "service_output_age_seconds{" not in (textfiles / "constellation-estate.prom").read_text()
+
+
+def test_timeout_cleanup_reports_pending_child_pid_without_waiting_forever(monkeypatch):
+    import pytest
+    import subprocess
+    seen = []
+
+    class Pending:
+        pid = 4242
+
+        def wait(self, timeout):
+            seen.append(timeout)
+            raise subprocess.TimeoutExpired(["fixture"], timeout)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(c.os, "killpg", lambda pid, sig: seen.append((pid, sig)))
+        original = subprocess.TimeoutExpired(["fixture"], 0.1)
+        with pytest.raises(RuntimeError, match="child PID 4242 remains pending exit"):
+            c.kill_and_reap(Pending(), original)
+    assert seen == [(4242, c.signal.SIGKILL), 0.2]
+    with pytest.raises(subprocess.TimeoutExpired):
+        c.run([sys.executable, "-c", "import time; time.sleep(5)"], 0.05)
+
+
+def test_symlinked_sqlite_uses_target_wal_path(tmp_path):
+    import sqlite3
+    target = tmp_path / "real.sqlite"
+    cx = sqlite3.connect(target); cx.execute("CREATE TABLE x (v)"); cx.close()
+    link = tmp_path / "link.sqlite"
+    link.symlink_to(target)
+    (tmp_path / "real.sqlite-wal").write_bytes(b"target wal")
+    (tmp_path / "link.sqlite-wal").write_bytes(b"wrong wal")
+    assert c.probe_worker("sqlite", str(link))["store_wal_bytes"] == len(b"target wal")
+
+
+def test_malformed_cache_is_discarded_and_missing_store_is_probed(tmp_path):
+    spec = ("demo", "store", "main", str(tmp_path / "missing.sqlite"), "sqlite")
+    key = c.probe_key(spec)
+    path = tmp_path / "state.json"
+    fake_values = {"store_bytes": 100, "store_wal_bytes": 0,
+                   "store_freelist_pages": 0, "store_page_size_bytes": 4096}
+    for malformed in [[],
+                      {"schema": "constellation.estate_probes/v1", "entries": {
+                          key: {"success": True, "attempted_at": "bad", "observed_at": 1,
+                                "values": fake_values}}},
+                      {"schema": "constellation.estate_probes/v1", "entries": {
+                          key: {"success": True, "attempted_at": time.time() + 3600,
+                                "observed_at": time.time() + 3600, "values": fake_values}}},
+                      {"schema": "constellation.estate_probes/v1", "entries": {
+                          key: {"success": True, "attempted_at": time.time(),
+                                "observed_at": time.time(), "values": dict(fake_values, store_bytes=float("nan"))}}}]:
+        path.write_text(json.dumps(malformed))
+        entry = c.collect_probes([spec], str(path), 1)[key]
+        assert entry["success"] is False
+        assert entry["values"] == {}
+
+
+def _coverage_run(monkeypatch, services_running):
+    monkeypatch.setattr(c, "run", fake_run({
+        "systemctl list-units --type=timer": (0, ""),
+        "systemctl list-unit-files": (0, ""),
+        "systemctl list-units --type=service": (0, "".join("%s loaded active running x\n" % u for u in services_running)),
+        "docker ps": (0, "")}))
+
+
+def test_expired_exclusion_stops_matching_and_is_reported_until_removed(monkeypatch):
+    reg = {"services": [], "unsupervised": {"systemd": [
+        {"match": "sampler.service", "reason": "temporary", "expires_at": "2034-02-03T04:05:06Z"}]}}
+    _coverage_run(monkeypatch, ["sampler.service"])
+    monkeypatch.setattr(c.time, "time", lambda: c.parse_utc("2034-02-03T04:05:05Z"))
+    assert c.coverage(reg, 10) == []
+    monkeypatch.setattr(c.time, "time", lambda: c.parse_utc("2034-02-03T04:05:06Z"))
+    assert c.coverage(reg, 10) == ["expired-exclusion:systemd:sampler.service (expired 2034-02-03T04:05:06Z)",
+                                   "systemd:sampler.service"]
+    # The unit has gone, but the stale exclusion is still a visible coverage defect until removed.
+    _coverage_run(monkeypatch, [])
+    assert c.coverage(reg, 10) == ["expired-exclusion:systemd:sampler.service (expired 2034-02-03T04:05:06Z)"]
+
+
+def test_registry_refuses_malformed_expiry_and_incomplete_holds():
+    import pytest
+    base = {"schema": c.REGISTRY_SCHEMA, "services": [{"name": "demo", "runtime": {"systemd": "demo.service"}}]}
+    for bad in ("2034-02-03 04:05", "tomorrow", 12345):
+        reg = dict(base, unsupervised={"systemd": [{"match": "x.service", "reason": "r", "expires_at": bad}]})
+        with pytest.raises((ValueError, TypeError)):
+            c.validate(reg)
+    hold = {"since": "2034-02-01T08:00:00Z", "reason": "held", "ref": "demo-maintenance-test", "recovery": "restart after fix"}
+    for missing in hold:
+        reg = json.loads(json.dumps(base)); reg["services"][0]["hold"] = {k: v for k, v in hold.items() if k != missing}
+        with pytest.raises(ValueError):
+            c.validate(reg)
+    reg = json.loads(json.dumps(base)); reg["services"][0]["hold"] = hold
+    c.validate(reg)
+
+
+def test_held_service_stays_down_with_its_hold_and_recovery_beside_the_verdict(monkeypatch):
+    monkeypatch.setattr(c, "run", fake_run({
+        "systemctl show demo.service -p ActiveState,SubState,ActiveEnterTimestamp": (0, "ActiveState=inactive\nSubState=dead\n")}))
+    hold = {"since": "2034-02-01T08:00:00Z", "reason": "paused for a fixture check", "ref": "demo-maintenance-test",
+            "recovery": "remove the test sentinel and start demo.service"}
+    out = c.evaluate({"name": "demo", "runtime": {"systemd": "demo.service"}, "hold": hold}, 10)
+    assert out["verdict"] == "DOWN" and out["hold"] == hold
+    assert out["reason"].startswith("HELD since 2034-02-01T08:00:00Z (demo-maintenance-test): paused for a fixture check; "
+                                    "recovery: remove the test sentinel and start demo.service | systemd demo.service is inactive/dead")
+    monkeypatch.setattr(c, "run", fake_run({
+        "systemctl show demo.service -p ActiveState,SubState,ActiveEnterTimestamp": (0, "ActiveState=active\nSubState=running\n")}))
+    out = c.evaluate({"name": "demo", "runtime": {"systemd": "demo.service"}, "hold": hold}, 10)
+    assert out["verdict"] == "OK" and "hold declared but service is OK" in out["reason"]
+
+
+def _snapshot(path, last_sync_at, ok="1"):
+    import sqlite3
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+    db.executemany("INSERT INTO meta VALUES (?, ?)", [("last_sync_at", last_sync_at), ("last_sync_ok", ok)])
+    db.commit(); db.close()
+
+
+def test_recent_publication_of_old_incident_knowledge_is_stale(tmp_path, monkeypatch):
+    now = c.parse_utc("2026-12-07T01:00:00Z")
+    monkeypatch.setattr(c.time, "time", lambda: now)
+    snap = tmp_path / "incidents.sqlite"
+    _snapshot(snap, "2026-12-07T00:59:00Z")
+    os.utime(snap, (now - 30, now - 30))
+    spec = {"kind": "incident-snapshot", "path": str(snap)}
+    states = {x["id"]: x["state"] for x in c.incident_snapshot_status(spec)[0]}
+    assert states == {"incident-snapshot.publication.fresh": "PRESENT", "incident-snapshot.source.fresh": "PRESENT",
+                      "incident-snapshot.source.sync_ok": "PRESENT"}
+    # Freshly republished, but the incident sync it carries is two hours old.
+    snap.unlink(); _snapshot(snap, "2026-12-06T23:00:00Z"); os.utime(snap, (now - 30, now - 30))
+    states = {x["id"]: x["state"] for x in c.incident_snapshot_status(spec)[0]}
+    assert states["incident-snapshot.publication.fresh"] == "PRESENT"
+    assert states["incident-snapshot.source.fresh"] == "STALE"
+    # Current content that has not been republished for an hour is a publication failure.
+    snap.unlink(); _snapshot(snap, "2026-12-07T00:59:00Z", ok="0"); os.utime(snap, (now - 3600, now - 3600))
+    states = {x["id"]: x["state"] for x in c.incident_snapshot_status(spec)[0]}
+    assert states["incident-snapshot.publication.fresh"] == "STALE"
+    assert states["incident-snapshot.source.sync_ok"] == "DEGRADED"
+    # A sync time in the future or missing is not evidence of freshness.
+    snap.unlink(); _snapshot(snap, "2026-12-07T02:00:00Z"); os.utime(snap, (now, now))
+    assert {x["id"]: x["state"] for x in c.incident_snapshot_status(spec)[0]}["incident-snapshot.source.fresh"] == "STALE"
+    snap.unlink(); _snapshot(snap, "not-a-time"); os.utime(snap, (now, now))
+    assert {x["id"]: x["state"] for x in c.incident_snapshot_status(spec)[0]}["incident-snapshot.source.fresh"] == "UNKNOWN"
+
+
+def test_snapshot_status_kind_degrades_the_service(tmp_path, monkeypatch):
+    now = time.time()
+    snap = tmp_path / "incidents.sqlite"
+    _snapshot(snap, "2000-01-01T00:00:00Z")
+    monkeypatch.setattr(c, "run", fake_run({
+        "systemctl show pub.timer -p ActiveState,SubState,ActiveEnterTimestamp": (0, "ActiveState=active\nSubState=waiting\n")}))
+    out = c.evaluate({"name": "incident-snapshot", "runtime": {"systemd": "pub.timer"},
+                      "status": {"kind": "incident-snapshot", "path": str(snap)}}, 10)
+    assert out["verdict"] == "DEGRADED" and out["failing"] == ["incident-snapshot.source.fresh"]

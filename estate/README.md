@@ -1,0 +1,149 @@
+# Estate supervision
+
+Constellation's operational promise for a host, in four parts:
+
+1. Know which services it is responsible for: `estate.<host>.json`, the estate
+   registry. A service missing from it is unsupervised.
+2. Know whether each one is doing its job: `constellation-estate-collect.py`
+   combines runtime state (systemd or Docker) with the project's own status
+   contract. That contract is the `.ops/observation.toml` producer emitting
+   `project.ops.status/v1`, a Labelwatch-recent watcher report, or an HTTP
+   probe. A required concern that is not `PRESENT` makes the service
+   `DEGRADED`, including a missing observation. A container that Docker calls
+   healthy is not thereby doing its job.
+3. Fix what it is authorized to fix: the remediation consumer.
+4. Say when it cannot: the attention evaluator reads `[inputs.estate]`. Its
+   `service-not-doing-its-job` rule sends a Slack notice after 600 s, giving the
+   service's own reason. The daily digest restates every open condition and
+   every declared pause.
+
+A deliberate pause is declared in the registry (`"declared": {"state":
+"paused", "since", "reason"}`). The service then shows as `PAUSED`: never an
+alert, always visible on the dashboard and in the digest.
+
+Keep host registries and their contract and definition snapshots with the
+deployment configuration. See the [repository and deployment mapping](../README.md#source-and-deployment).
+
+The registry's `definitions` pin every alert and policy definition to the
+identity its own subsystem computes: a file sha256, the attention
+`attention_policy_digest` from `check-config`, or NQ's saved-check
+`definition_digest`. Each pass compares the deployed side, and any mismatch
+makes `estate-definitions` DEGRADED, naming the definition. The deployment
+owner verifies registry pins against the committed declared copies.
+
+Each `constellation.estate/v1` document also carries `registry_sha256`, the
+lowercase SHA-256 of the exact registry bytes read for that pass. This additive
+field lets the existing release verifier distinguish a fresh observation of
+the intended declaration from an old or differently configured `OK` result.
+It is provenance, not authorization or an assertion of current service health.
+Older readers may ignore it; a verifier requiring it must report older reports
+as unsupported. A test vector is shipped in `fixtures/definition-release/`.
+
+`nq-watcher-admission` definitions use the NQ-owned bounded read operation
+`nq --config FILE --json watcher inspect INSTANCE`. The collector requires
+`nq.watcher_inspection.v1`, the exact instance and a valid binding digest,
+then compares that digest with the declared pin. NQ performs its own config,
+profile, protocol/corpus, capability and execution-identity checks; Monitor
+does not implement them. An older CLI, failed verification or unsupported
+response is UNKNOWN. `program` may name an exact side-by-side NQ read artifact
+so enrollment and the resident NQ binary remain unchanged. Its file identity
+must also be pinned by the site registry. Admission verification does not
+collect observations or assert service health. The shared
+`fixtures/watcher-inspection-v1.json` vector is also in NQ's CLI tests.
+Admission inspection runs in the collector's account and needs access to the
+loader metadata required by NQ's startup-image identity checks. A failed read
+produces UNKNOWN. Source and contract tests qualify the read behavior in fixtures.
+
+Install on the host:
+
+    install -D -m 0755 constellation-estate-collect.py /usr/local/lib/constellation-estate/constellation-estate-collect.py
+    install -D -m 0644 <registry from the deployment repo> /etc/constellation-estate/estate.json
+    install -m 0644 constellation-estate-collect.{service,timer} /etc/systemd/system/
+    systemctl daemon-reload && systemctl enable --now constellation-estate-collect.timer
+    # attention.toml:  [inputs.estate]  path = "/var/lib/constellation-estate/estate.json"
+
+## Metric alerts: vmalert as an attention input
+
+`metric-alerts-collect.py` reads vmalert's `/api/v1/rules` once (1 MiB bound)
+and writes `constellation.metric_alerts/v1`: every loaded alerting rule with
+the same definition identity the estate collector pins
+(`constellation.vmalert_policy/v1`), its state, health, last evaluation and
+alert instances. The attention evaluator's `[inputs.metric_alerts]` turns each
+rule labelled `attention: "true"` into a condition (`metric-alert-firing`,
+notice after 60 s, carrying the alert's own summary); see
+`docs/ATTENTION.md`. It observes only: no evaluation, no notifier, and an
+unreadable source leaves the last good document in place and exits 1.
+
+    useradd --system --no-create-home --shell /usr/sbin/nologin constellation-metrics
+    install -D -m 0755 metric-alerts-collect.py constellation-estate-collect.py /usr/local/lib/constellation-estate/
+    install -m 0644 constellation-metric-alerts-collect.{service,timer} /etc/systemd/system/
+    systemctl daemon-reload && systemctl enable --now constellation-metric-alerts-collect.timer
+    # attention.toml:  [inputs.metric_alerts]  path = "/var/lib/constellation-metric-alerts/metric-alerts.json"
+
+`--declared <declared-vmalert-policy.json>` carries the deployment
+repository's declared policy identity so the evaluator can tell a firing
+alert under a drifted definition set from one under the declared set. The
+shared vector `fixtures/vmalert-rules-runtime-v1.json` is consumed by
+`test_metric_alerts.py` and by the evaluator's tests.
+
+## External file probes (P1)
+
+The registry may add read-only file probes to a service entry. P2 will derive
+these entries from service declarations; this collector reads the additive JSON
+form today:
+
+```json
+"probes": {
+  "stores": [{"name": "main", "path": "/var/lib/example/main.sqlite"}],
+  "outputs": [{"name": "report", "path": "/var/lib/example/report.json"}],
+  "backups": [{"name": "daily", "path": "/var/backups/example.sqlite"}]
+}
+```
+
+Names are unique lowercase tokens within each list. Paths are absolute host
+paths visible to the collector account. A container-only path must be exposed
+as a read-only host path before declaration. A missing path is a failed probe,
+never a zero-size file or a healthy result. A store means a SQLite database.
+The collector does not open it through SQLite or create any sibling file. It
+reads the 100-byte main database header, checks the SQLite magic and page size,
+and reads the main-header freelist count. For a declared symlink, it reads the
+resolved target and measures the WAL beside that target. The freelist count
+may lag uncheckpointed WAL changes; none of these file measurements asserts
+transactional SQLite health.
+WAL absence yields zero WAL bytes only after the database itself was read and
+validated.
+
+The existing two-minute timer is the fast schedule: filesystem capacity and
+file mtimes are checked on every pass. SQLite header and WAL geometry run every
+ten minutes by default (`--probe-slow-seconds`). Each file operation runs in a
+child process with its own three-second deadline (`--probe-timeout`), with at
+most four probe workers. Service checks run with at most four workers
+(`--service-workers`). A delayed service status producer cannot prevent probes
+from publishing, because the probe textfile is replaced before service checks
+begin. If a child remains blocked after its deadline and SIGKILL, the collector
+reports its exact PID as pending exit; it does not wait without a bound. Command
+stdout retains at most 1 MiB (4 KiB for a probe), while stderr
+retains its final 2 KiB; both pipes are drained throughout execution.
+
+`--textfile-dir` must name the existing node_exporter textfile directory when
+probes are declared. The service unit uses `/var/lib/prometheus/node-exporter`.
+The collector atomically replaces `constellation-estate.prom` there and stores
+the schedule cache as `probe-state.json` beside its estate JSON output. The
+collector discards malformed or future-dated cache entries and probes again. The
+textfile exposes `service_filesystem_avail_bytes`,
+`service_filesystem_avail_inodes`, `service_store_bytes`,
+`service_store_wal_bytes`, `service_store_freelist_pages`,
+`service_store_page_size_bytes`, `service_store_age_seconds`,
+`service_output_age_seconds`, `service_backup_age_seconds`, and
+`service_backup_created_timestamp_seconds`. The backup timestamp is file mtime,
+not a verified creation or successful restore time. Measurement labels include
+`service` and the appropriate `store`, `output`, or `backup` name.
+
+Every operation also emits `service_probe_success{service,<kind>,probe}`. A
+failure emits zero and omits its measurement families; it cannot turn missing
+data into a clear reading. `service_probe_last_success_timestamp_seconds` and
+`service_probe_observed_timestamp_seconds` retain the observation time when a
+slow probe is skipped, and last success survives a failed attempt. Rules must
+check success, observation age, and textfile freshness (node_exporter's
+`node_textfile_mtime_seconds`) before treating measurements as current. The
+collector removes old metric series when a registry removes its probes.

@@ -479,8 +479,7 @@ fn nq_command_errors_name_the_exact_post_intent_stage_and_acquisition() {
         &harness.audit_dir,
     )
     .expect("coproducer");
-    let mut expected_sequence = 1;
-    for (tamper, stage, code) in [
+    let cases = [
         (Tamper::AcquirePreLaunchFails, "acquire", "nq_spawn"),
         (
             Tamper::AcquireFails,
@@ -489,7 +488,8 @@ fn nq_command_errors_name_the_exact_post_intent_stage_and_acquisition() {
         ),
         (Tamper::ReplayDiffers, "mandatory_replay", "replay_mismatch"),
         (Tamper::QualifyFails, "qualify", "nq_refused"),
-    ] {
+    ];
+    for (expected_sequence, (tamper, stage, code)) in (1..).zip(cases) {
         nq.set_tamper(tamper);
         let error = coproducer
             .run_occurrence(&harness.reactor)
@@ -530,7 +530,6 @@ fn nq_command_errors_name_the_exact_post_intent_stage_and_acquisition() {
                     .contains("replay_detail=fixture: no such local successor")
             );
         }
-        expected_sequence += 1;
     }
     harness.finish();
 }
