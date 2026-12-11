@@ -79,12 +79,19 @@ python3 - "$deb" "$commit" "$version" "$build_id" "$image" "$image_id" "$tree" "
     > "$out/BUILD-RECORD.json" <<'PY'
 import hashlib, json, pathlib, sys
 deb, commit, version, build_id, image, image_id, tree, lock, epoch = sys.argv[1:]
+# The toolchain is the one the packaged cohort reports; build-deb.sh already
+# verified that every executable in the cohort agrees on it.
+cohort = json.loads(pathlib.Path(deb[:-len(".deb")] + ".build-identity.json").read_text())
+identity = cohort["executables"]["constellation-host-posture"]["build_info"]["toolchain_identity"]
+if not identity.startswith("rustc "):
+    sys.exit("unexpected toolchain identity: " + identity)
+toolchain = identity.split()[1]
 print(json.dumps({
     "schema": "constellation.host_posture_package_build_record.v1",
     "source_commit": commit, "package_version": version, "build_id": build_id,
     "package": pathlib.Path(deb).name,
     "package_sha256": "sha256:" + hashlib.sha256(pathlib.Path(deb).read_bytes()).hexdigest(),
-    "builder_image": image, "builder_image_id": image_id, "toolchain": "1.94.0",
+    "builder_image": image, "builder_image_id": image_id, "toolchain": toolchain,
     "source_tree_digest": "sha256:" + tree, "cargo_lock_digest": "sha256:" + lock,
     "source_date_epoch": int(epoch),
 }, indent=2, sort_keys=True))
