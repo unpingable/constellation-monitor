@@ -64,7 +64,10 @@ occurrence and activation, recovers only journal history, and starts with no
 support or deadlines. The first publication is unknown. Acquisition runs on a
 separate bounded worker so periodic projection continues while NQ is blocked;
 silence therefore becomes unknown when Pulse support expires. Clean stop also
-withdraws support and publishes unknown. Journal damage, exhausted bounds,
+withdraws support and publishes unknown. The SIGTERM/SIGINT/SIGHUP handler is
+installed before the journal is opened, so a stop during startup, or during a
+journal append, still ends through the clean shutdown with every begun append
+committed. Journal damage, exhausted bounds,
 package mismatch, pathname custody failure and a concurrent writer fail closed.
 The exact loaded configuration digest and fresh process identities are emitted
 at preflight/startup. Journal bytes/records are bounded by the owner journal;

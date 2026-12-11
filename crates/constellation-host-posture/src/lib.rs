@@ -1051,27 +1051,30 @@ pub fn preflight(config: &HostPostureConfig) -> Result<()> {
         load_package(&config.qualification_package_dir)?,
     )?;
     println!("activation_receipt={activation_receipt}");
-    if config.journal_path().exists() {
-        let journal_config = JournalConfigV1 {
-            schema_version: SCHEMA_VERSION_V1,
-            journal_id: format!("journal:{}", config.receiver_id),
-            bounds: config.journal_bounds,
-        };
-        let report = HistoricalJournal::scan(config.journal_path(), &journal_config)
-            .map_err(|error| map_error("journal_recovery", error))?;
-        if report.outcome != pulse_runtime::JournalRecoveryOutcomeV1::Clean {
-            return Err(HostPostureError::new(
-                "journal_recovery",
-                format!(
-                    "journal is not clean: {:?} {:?}",
-                    report.outcome, report.damage
-                ),
-            ));
-        }
-        report
-            .project_history()
-            .map_err(|error| map_error("journal_recovery", error))?;
+    require_clean_journal(config)
+}
+
+/// The journal premise of `preflight`: an existing journal must scan clean
+/// and project its history. Any damage, including an uncommitted suffix, is
+/// refused; nothing here repairs or truncates the journal.
+fn require_clean_journal(config: &HostPostureConfig) -> Result<()> {
+    if !config.journal_path().exists() {
+        return Ok(());
     }
+    let report = HistoricalJournal::scan(config.journal_path(), &journal_config(config))
+        .map_err(|error| map_error("journal_recovery", error))?;
+    if report.outcome != pulse_runtime::JournalRecoveryOutcomeV1::Clean {
+        return Err(HostPostureError::new(
+            "journal_recovery",
+            format!(
+                "journal is not clean: {:?} {:?}",
+                report.outcome, report.damage
+            ),
+        ));
+    }
+    report
+        .project_history()
+        .map_err(|error| map_error("journal_recovery", error))?;
     Ok(())
 }
 
@@ -1161,22 +1164,70 @@ fn journal_config(config: &HostPostureConfig) -> JournalConfigV1 {
     }
 }
 
+/// A termination request (SIGTERM, SIGINT or SIGHUP) for `run`.
+///
+/// systemd stops the unit with SIGTERM. Until this handler is installed the
+/// default disposition ends the process at once, and an end that falls between
+/// a journal data frame and its commit marker leaves an uncommitted suffix
+/// that `preflight` and the next `run` refuse. Opening the journal therefore
+/// takes a `StopSignal`, so the handler exists before the first journal byte
+/// is written. A stop that arrives during startup only sets the flag; the
+/// runner then leaves through its ordinary clean shutdown, and every journal
+/// append it began is committed.
+struct StopSignal {
+    requested: Arc<AtomicBool>,
+}
+
+impl StopSignal {
+    fn install() -> Result<Self> {
+        let requested = Arc::new(AtomicBool::new(false));
+        let handler_flag = Arc::clone(&requested);
+        ctrlc::set_handler(move || handler_flag.store(true, Ordering::SeqCst))
+            .map_err(|error| map_error("signal_handler", error))?;
+        Ok(Self { requested })
+    }
+
+    fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.requested)
+    }
+}
+
+/// Open the existing clean journal, or create it. Requires the installed
+/// `StopSignal`; see there for why.
+fn open_service_journal(
+    config: &HostPostureConfig,
+    _stop: &StopSignal,
+) -> Result<(
+    HistoricalJournal,
+    Option<pulse_runtime::JournalRecoveryReportV1>,
+)> {
+    let journal_path = config.journal_path();
+    if journal_path.exists() {
+        let (journal, recovery) =
+            HistoricalJournal::open_clean(&journal_path, journal_config(config))
+                .map_err(|error| map_error("journal_recovery", error))?;
+        Ok((journal, Some(recovery)))
+    } else {
+        let journal = HistoricalJournal::create_new(&journal_path, journal_config(config))
+            .map_err(|error| map_error("journal_create", error))?;
+        Ok((journal, None))
+    }
+}
+
 fn start_reactor(
     config: &HostPostureConfig,
     profile: &CorrespondenceProfileV1,
     incarnation: IncarnationId,
     process: &ProcessIdentity,
+    stop: &StopSignal,
 ) -> Result<(LocalCrashReactor, DigestV1)> {
     let runtime_config = runtime_config(config, process);
     let registration = profile
         .consumer_registration(incarnation, &process.activation_id)
         .map_err(|error| map_error("registration", error))?;
-    let journal_path = config.journal_path();
-    let journal_config = journal_config(config);
     let package = load_package(&config.qualification_package_dir)?;
-    let (mut runtime, journal) = if journal_path.exists() {
-        let (journal, recovery) = HistoricalJournal::open_clean(&journal_path, journal_config)
-            .map_err(|error| map_error("journal_recovery", error))?;
+    let (journal, recovery) = open_service_journal(config, stop)?;
+    let mut runtime = if let Some(recovery) = recovery {
         let projection = recovery
             .project_history()
             .map_err(|error| map_error("journal_recovery", error))?;
@@ -1187,13 +1238,10 @@ fn start_reactor(
             0,
         )
         .map_err(|error| map_error("runtime_recovery", error))?;
-        (runtime, journal)
+        runtime
     } else {
-        let journal = HistoricalJournal::create_new(&journal_path, journal_config)
-            .map_err(|error| map_error("journal_create", error))?;
-        let runtime = ReceiverSchedulerRuntime::new(runtime_config.clone())
-            .map_err(|error| map_error("runtime", error))?;
-        (runtime, journal)
+        ReceiverSchedulerRuntime::new(runtime_config.clone())
+            .map_err(|error| map_error("runtime", error))?
     };
     let activation_receipt = activate_package(&mut runtime, &registration, package)?;
     if runtime
@@ -1329,7 +1377,9 @@ pub fn run(config: &HostPostureConfig) -> Result<()> {
         .map_err(|error| map_error("boot_identity", error))?;
     let process = fresh_process_identity()?;
     emit_runtime_identity("run", config, &profile, &process)?;
-    let (reactor, activation_receipt) = start_reactor(config, &profile, incarnation, &process)?;
+    let stop = StopSignal::install()?;
+    let (reactor, activation_receipt) =
+        start_reactor(config, &profile, incarnation, &process, &stop)?;
     println!("activation_receipt={activation_receipt}");
     let selector = live_support_selector(&reactor.snapshot(), &profile.consumer())
         .map_err(|error| map_error("projection_selector", error))?;
@@ -1337,10 +1387,7 @@ pub fn run(config: &HostPostureConfig) -> Result<()> {
     policy
         .validate()
         .map_err(|error| map_error("projection_policy", error))?;
-    let stopping = Arc::new(AtomicBool::new(false));
-    let signal = Arc::clone(&stopping);
-    ctrlc::set_handler(move || signal.store(true, Ordering::SeqCst))
-        .map_err(|error| map_error("signal_handler", error))?;
+    let stopping = stop.flag();
 
     let mut last_published = initial_publication_time(&config.publication_root)?;
     let mut nonce_sequence = 1_u64;
@@ -1568,6 +1615,227 @@ pub fn run(config: &HostPostureConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::{Command, ExitStatus};
+
+    use pulse_runtime::{JournalDurabilityModeV1, JournalRecordBodyV1, JournalWriteStageV1};
+    use pulse_types::{SparseDurableEventKindV1, SparseDurableEventV1, SparseEventId};
+
+    const STOP_CHILD_MODE: &str = "CONSTELLATION_HOST_POSTURE_TEST_STOP_CHILD_MODE";
+    const STOP_CHILD_STATE_ROOT: &str = "CONSTELLATION_HOST_POSTURE_TEST_STOP_CHILD_STATE_ROOT";
+    const SIGTERM: i32 = 15;
+
+    fn scratch_config(label: &str) -> HostPostureConfig {
+        let root = std::env::temp_dir().join(format!(
+            "host-posture-{label}-{}-{}",
+            std::process::id(),
+            unix_now_ms().expect("wall clock")
+        ));
+        fs::create_dir(&root).expect("create scratch state root");
+        config_for_state_root(root)
+    }
+
+    fn config_for_state_root(state_root: PathBuf) -> HostPostureConfig {
+        let mut config = toml::from_str::<HostPostureConfig>(&example_config())
+            .expect("packaged example must decode as runner configuration");
+        config.state_root = state_root;
+        config
+    }
+
+    fn epoch() -> MonotonicEpochV1 {
+        MonotonicEpochV1 {
+            schema_version: SCHEMA_VERSION_V1,
+            epoch_id: IncarnationId::new("epoch:stop-test"),
+            receiver: ReceiverId::new("receiver:constellation-host-posture"),
+            receiver_incarnation: IncarnationId::new("receiver-incarnation:stop-test"),
+            clock_id: ClockId::new("clock:stop-test"),
+            origin_runtime_monotonic_ms: 0,
+            clock_source: "std::time::Instant/process-local".to_owned(),
+        }
+    }
+
+    fn event(id: &str, at: u64) -> JournalRecordBodyV1 {
+        JournalRecordBodyV1::SparseEvent {
+            event: SparseDurableEventV1 {
+                schema_version: SCHEMA_VERSION_V1,
+                event_id: SparseEventId::new(id),
+                at_monotonic_ms: at,
+                event: SparseDurableEventKindV1::MonitorCapabilityChanged {
+                    state: "fixture".to_owned(),
+                    detail: format!("acquisition {id}"),
+                },
+            },
+        }
+    }
+
+    fn append(journal: &mut HistoricalJournal, id: &str, at: u64) {
+        journal
+            .append(
+                epoch(),
+                at,
+                None,
+                event(id, at),
+                JournalDurabilityModeV1::FileSynced,
+            )
+            .expect("fixture append commits");
+    }
+
+    /// Child process body: commit one record, then begin a second and deliver
+    /// SIGTERM to this process after its data frame is synced but before its
+    /// commit marker is written — the point at which the lw2/lw3 rehearsal
+    /// stop left an uncommitted suffix. Mode `runner` opens the journal the
+    /// way `run` does; mode `unhandled` writes it with no handler installed.
+    #[test]
+    #[ignore = "child process of the stop-during-append tests"]
+    fn stop_during_append_child() {
+        let (Ok(mode), Ok(state_root)) = (
+            std::env::var(STOP_CHILD_MODE),
+            std::env::var(STOP_CHILD_STATE_ROOT),
+        ) else {
+            return;
+        };
+        let config = config_for_state_root(PathBuf::from(state_root));
+        let (mut journal, stop) = match mode.as_str() {
+            "runner" => {
+                let stop = StopSignal::install().expect("install stop signal");
+                let (journal, _) = open_service_journal(&config, &stop).expect("open journal");
+                (journal, Some(stop))
+            }
+            "unhandled" => (
+                HistoricalJournal::create_new(config.journal_path(), journal_config(&config))
+                    .expect("create journal"),
+                None,
+            ),
+            other => panic!("unknown child mode {other}"),
+        };
+        append(&mut journal, "event:committed", 1);
+        let pid = std::process::id().to_string();
+        journal
+            .append_with_qualification_hook(
+                epoch(),
+                2,
+                None,
+                event("event:in-flight", 2),
+                JournalDurabilityModeV1::FileSynced,
+                &mut |stage| {
+                    if stage != JournalWriteStageV1::DataFrameSynced {
+                        return Ok(());
+                    }
+                    let status = Command::new("kill").args(["-TERM", &pid]).status()?;
+                    assert!(status.success(), "kill -TERM {pid} failed: {status}");
+                    let sent = Instant::now();
+                    while sent.elapsed() < Duration::from_secs(5) {
+                        if stop
+                            .as_ref()
+                            .is_some_and(|stop| stop.requested.load(Ordering::SeqCst))
+                        {
+                            return Ok(());
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    panic!("SIGTERM was neither handled nor fatal within 5 s");
+                },
+            )
+            .expect("in-flight append commits after the stop request");
+        drop(journal);
+    }
+
+    fn run_stop_child(mode: &str, config: &HostPostureConfig) -> ExitStatus {
+        Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "tests::stop_during_append_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(STOP_CHILD_MODE, mode)
+            .env(STOP_CHILD_STATE_ROOT, &config.state_root)
+            .status()
+            .expect("spawn stop child")
+    }
+
+    fn committed_records(config: &HostPostureConfig) -> usize {
+        HistoricalJournal::scan(config.journal_path(), &journal_config(config))
+            .expect("scan journal")
+            .records_recovered
+    }
+
+    #[test]
+    fn sigterm_during_runner_journal_append_leaves_a_journal_preflight_accepts() {
+        let config = scratch_config("stop-runner");
+        let status = run_stop_child("runner", &config);
+        assert!(
+            status.success(),
+            "runner child did not exit cleanly: {status}"
+        );
+        require_clean_journal(&config).expect("preflight journal premise after a stop");
+        assert_eq!(committed_records(&config), 2);
+        fs::remove_dir_all(&config.state_root).expect("remove scratch state root");
+    }
+
+    #[test]
+    fn sigterm_without_a_handler_leaves_an_uncommitted_suffix_that_stays_refused() {
+        let config = scratch_config("stop-unhandled");
+        let status = run_stop_child("unhandled", &config);
+        assert_eq!(status.signal(), Some(SIGTERM), "child status {status}");
+        let error = require_clean_journal(&config).expect_err("uncommitted suffix is refused");
+        assert_eq!(error.code, "journal_recovery");
+        assert_eq!(
+            error.detail,
+            "journal is not clean: RecoveredThroughValidPrefix Some(UncommittedSuffix)"
+        );
+        assert_eq!(committed_records(&config), 1);
+        fs::remove_dir_all(&config.state_root).expect("remove scratch state root");
+    }
+
+    fn committed_fixture(label: &str) -> (HostPostureConfig, Vec<u8>) {
+        let config = scratch_config(label);
+        let mut journal =
+            HistoricalJournal::create_new(config.journal_path(), journal_config(&config))
+                .expect("create journal");
+        append(&mut journal, "event:first", 1);
+        append(&mut journal, "event:second", 2);
+        drop(journal);
+        require_clean_journal(&config).expect("fixture journal is clean");
+        let bytes = fs::read(config.journal_path()).expect("read journal");
+        (config, bytes)
+    }
+
+    fn assert_refused(config: &HostPostureConfig, bytes: &[u8], damage: &str) {
+        fs::write(config.journal_path(), bytes).expect("write damaged journal");
+        let error = require_clean_journal(config).expect_err("damaged journal is refused");
+        assert_eq!(error.code, "journal_recovery");
+        assert!(
+            error.detail.contains(damage),
+            "expected {damage} in {}",
+            error.detail
+        );
+    }
+
+    #[test]
+    fn corrupt_or_torn_committed_records_are_still_refused() {
+        let (config, clean) = committed_fixture("corrupt");
+        let needle = b"acquisition event:first";
+        let at = clean
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .expect("first payload is present");
+
+        let mut payload = clean.clone();
+        payload[at] ^= 0x01;
+        assert_refused(&config, &payload, "Refused Some(InteriorCorruption)");
+
+        let mut marker = clean.clone();
+        let last = marker.len() - 1;
+        marker[last] ^= 0x01;
+        assert_refused(&config, &marker, "Some(InteriorCorruption)");
+
+        let torn = &clean[..clean.len() - 1];
+        assert_refused(&config, torn, "Some(TruncatedCommitMarker)");
+
+        fs::remove_dir_all(&config.state_root).expect("remove scratch state root");
+    }
 
     #[test]
     fn packaged_example_decodes_with_the_owner_schema() {
