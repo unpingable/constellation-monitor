@@ -637,11 +637,19 @@ Only first notices for `service-not-doing-its-job` and
 `service-endpoint-unavailable` on exact service names can be held. An upstream
 with its own confirmed failed dependency cannot hold another notice. This
 limits the hold to one declared edge from a visible upstream. Cycles leave
-their notices eligible. Unit-keyed NQ conditions, pages, remediation and
-retries or resolutions of submitted notifications follow their existing paths.
+their notices eligible. Endpoint probes carry the exact local estate service
+name in the admitted `constellation_service` label. Ordinary metric alerts
+may aggregate instances. Unit-attributed OOM and restart alerts identify a
+site, systemd unit, and signal. That identity alone cannot join a logical
+estate service, so those alerts remain eligible for independent notices.
+Unit-keyed NQ conditions, pages, remediation, and retries or resolutions of
+submitted notifications follow their existing paths.
 
 The dependent stays active in the report and in incident history with its
-original observation and opening time. The detection note identifies the hold.
+original observation and opening time. Open the incident's timeline in
+Workbench and look under **Detection evidence**. An incident sync during the
+hold records the child's observation and the upstream named in the note.
+**Notification attempts** shows attempts only after actual submission.
 Inspect `suppressed_notifications.entries` for `dependency_down`, the upstream
 name, the estate collection time, and the registry digest.
 `dependency_trigger_held` marks an active episode awaiting its first notice.
@@ -657,6 +665,15 @@ relevant dependency edges through the approved registry while this version
 is still running. Wait for the held episodes to notify or recover through fresh
 observations. The older state reader refuses an active pending-hold field.
 Preserve state and incident history through the package change.
+
+The local `dependency_suppression` evaluator fixtures exercise restart,
+expiry, recovery, non-delivery to an upstream, cycles, and site scope.
+They also exercise ordinary delivery for a unit-attributed metric and a
+host aggregate during an endpoint hold.
+
+```sh
+cargo test --locked -p constellation-attention --test evaluator dependency_suppression
+```
 
 One estate condition pages: `remediation-journal-critical`,
 `service:remediation-journal-critical:remediation-consumer`, over the same

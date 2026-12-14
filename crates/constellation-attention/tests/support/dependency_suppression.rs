@@ -284,3 +284,64 @@ fn dependency_hold_endpoint_expires_when_estate_becomes_stale_after_restart() {
     assert_eq!(condition(&result, &id).unwrap()["observation"], "present");
     assert_eq!(result["suppressed_notifications"]["count"], 0);
 }
+
+#[test]
+fn dependency_hold_leaves_exact_unit_metrics_and_host_aggregates_independent() {
+    let h = endpoint_and_estate();
+    let mut app = down_api();
+    app["runtime"] = json!({"kind": "systemd", "target": "api.service", "up": false});
+    for offset in [0, 90] {
+        publish_estate(&h, T0 + offset, "reference", &[app.clone(), down_db()]);
+        write_endpoints(
+            &h,
+            T0 + offset,
+            &[("api", "http", Some("1")), ("database", "tcp", Some("1"))],
+            |document| {
+                let base = document["rules"][0].clone();
+                for (name, unit) in [("ApiOom", Some("api.service")), ("HostOom", None)] {
+                    let mut rule = base.clone();
+                    rule["name"] = json!(name);
+                    let labels = rule["labels"].as_object_mut().unwrap();
+                    for label in [
+                        "constellation_service",
+                        "probe",
+                        "constellation_value_codes",
+                    ] {
+                        labels.remove(label);
+                    }
+                    if let Some(unit) = unit {
+                        labels.extend([
+                            ("attention_unit".into(), json!(unit)),
+                            ("attention_site".into(), json!("reference")),
+                            ("attention_signal".into(), json!("oom_kill")),
+                        ]);
+                    }
+                    rule["instances"] = json!([{"value":"7", "state":"firing",
+                        "labels":{"site":"reference", "instance":"fixture", "systemd_unit":unit}}]);
+                    rule["firing_sites"] = json!({"reference": 1});
+                    document["rules"].as_array_mut().unwrap().push(rule);
+                }
+            },
+        );
+        let evaluated = h.evaluate(T0 + offset);
+        if offset == 90 {
+            let unit = evaluated["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| {
+                    row["rule"] == "metric-alert-firing"
+                        && row["reference"]["systemd_unit"] == "api.service"
+                })
+                .unwrap();
+            assert_eq!(unit["reference"]["signal"], "oom_kill");
+            let calls = intents(&evaluated);
+            assert!(calls.contains(&trigger(unit["id"].as_str().unwrap())));
+            assert!(calls.contains(&trigger(
+                "constellation:reference:host_posture:metric-alert-firing:host-oom"
+            )));
+            assert!(!calls.contains(&trigger(&endpoint_id("api"))));
+            assert!(calls.contains(&trigger(&endpoint_id("database"))));
+        }
+    }
+}
