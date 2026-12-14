@@ -14,9 +14,9 @@ pub mod build_info;
 #[path = "../../../build-support/host-posture-helper/build_identity_input.rs"]
 mod build_identity_input;
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, VerifyingKey};
@@ -38,8 +38,10 @@ pub const PROFILE_ID: &str = "nq.host";
 pub const PROFILE_VERSION: &str = "1";
 pub const PROFILE_DIGEST: &str =
     "sha256:c8c10fed1cc5598d953b4defbc98e8c106fc59e035c249d43681698a5c7b4ff9";
+/// nq_profiles::profile_semantic_id(host::MODULE.descriptor()) at NQ 6014b264.
+/// Recheck the full evaluator closure when changing the paired NQ package.
 pub const PROFILE_SEMANTIC_ID: &str =
-    "sha256:382b8dac14ef9353a3603757d60fc8fbc727e1bcaf088c9aab4bdf895d3f6ab1";
+    "sha256:7ea3a5dd5194f12258e407fdbf922436d8fa316bb04be9ce86a8c51881855973";
 pub const THRESHOLD_POLICY_ID: &str = "nq.host.load_pressure.threshold_policy";
 pub const THRESHOLD_POLICY_VERSION: &str = "1";
 pub const THRESHOLD_POLICY_DIGEST: &str =
@@ -52,7 +54,7 @@ const PROC_LOADAVG: &str = "/proc/loadavg";
 const PROC_UPTIME: &str = "/proc/uptime";
 const PROC_BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 const MAX_SOURCE_BYTES: usize = 4_096;
-const MAX_RECORDS: usize = 1_024;
+const MAX_RECEIPT_BYTES: usize = 128 * 1_024;
 const SIGNATURE_DOMAIN: &[u8] = b"pulse/nq-host-load-pressure-support/evidence/v1\0";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -102,7 +104,7 @@ pub struct LoadSupportConfigV1 {
 
 impl LoadSupportConfigV1 {
     pub fn from_path(path: &Path) -> Result<Self, String> {
-        let bytes = read_regular_bounded(path, 64 * 1_024)?;
+        let bytes = read_regular_bounded(path, 64 * 1_024).map_err(|error| error.to_string())?;
         let value: Self = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
         value.validate()?;
         Ok(value)
@@ -428,7 +430,7 @@ fn ingest_with(
     }
     let receipt_path = occurrence_path(&config.receipt_directory, acquisition_id);
     if receipt_path.exists() {
-        let existing = read_receipt(&receipt_path)?;
+        let existing = read_receipt(&receipt_path).map_err(|error| error.to_string())?;
         verify_receipt(config, &existing)?;
         if existing.evidence != envelope {
             return Err("replayed acquisition conflicts with the retained exact envelope".into());
@@ -471,22 +473,24 @@ fn resolve_with(
 ) -> Result<QualifiedSupportV1, String> {
     config.validate()?;
     validate_query(config, query)?;
+    let boot = clock.now()?.clock_id;
+    let latest = latest_receipt(config, &boot)?;
+    // Evaluate at the end of the scan. Reading history must not extend reliance.
     let now = clock.now()?;
-    let mut receipts = load_receipts(config)?;
-    receipts.sort_by(|left, right| {
-        (left.received_at.tick_ms, left.receipt_id.as_str())
-            .cmp(&(right.received_at.tick_ms, right.receipt_id.as_str()))
-    });
-    let latest = receipts
-        .into_iter()
-        .rfind(|receipt| receipt.received_at.clock_id == now.clock_id);
+    let latest = latest.filter(|_| now.clock_id == boot);
     let (standing, expiry, evidence_refs, contradiction_refs) = match latest {
         None => (QualifiedStandingV1::Unknown, None, vec![], vec![]),
-        Some(receipt) if now.tick_ms >= receipt.expiry_tick_ms => (
+        Some(receipt) if receipt.received_at.tick_ms > now.tick_ms => (
+            QualifiedStandingV1::Contradictory,
+            None,
+            vec![],
+            vec![receipt.evidence.evidence.evidence_id],
+        ),
+        Some(receipt) if now.tick_ms >= receipt.reliance_expiry() => (
             QualifiedStandingV1::Expired,
             Some(SupportExpiryV1 {
                 clock_id: now.clock_id.clone(),
-                tick: receipt.expiry_tick_ms,
+                tick: receipt.reliance_expiry(),
             }),
             vec![receipt.evidence.evidence.evidence_id],
             vec![],
@@ -505,7 +509,7 @@ fn resolve_with(
             QualifiedStandingV1::Current,
             Some(SupportExpiryV1 {
                 clock_id: now.clock_id.clone(),
-                tick: receipt.expiry_tick_ms,
+                tick: receipt.reliance_expiry(),
             }),
             vec![receipt.evidence.evidence.evidence_id],
             vec![],
@@ -572,42 +576,69 @@ fn validate_query(
     Ok(())
 }
 
-fn load_receipts(
-    config: &LoadSupportConfigV1,
-) -> Result<Vec<ReceivedLoadPressureSupportV1>, String> {
-    let mut paths = Vec::new();
-    match fs::read_dir(&config.receipt_directory) {
-        Ok(entries) => {
-            for entry in entries {
-                let entry = entry.map_err(|error| error.to_string())?;
-                if entry
-                    .file_type()
-                    .map_err(|error| error.to_string())?
-                    .is_file()
-                    && entry
-                        .path()
-                        .extension()
-                        .is_some_and(|extension| extension == "json")
-                {
-                    paths.push(entry.path());
-                    if paths.len() > MAX_RECORDS {
-                        return Err("support receipt store exceeds its closed record bound".into());
-                    }
-                }
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.to_string()),
+impl ReceivedLoadPressureSupportV1 {
+    fn reliance_expiry(&self) -> u64 {
+        // Source age is inclusive, receiver expiry exclusive. A late intake
+        // cannot give an old signed observation another five minutes.
+        let observed = self.evidence.evidence.observed_at.tick_ms;
+        self.expiry_tick_ms
+            .min(observed.saturating_add(SUPPORT_VALIDITY_MS + 1))
     }
-    paths.sort();
-    paths
-        .iter()
-        .map(|path| {
-            let receipt = read_receipt(path)?;
-            verify_receipt(config, &receipt)?;
-            Ok(receipt)
-        })
-        .collect()
+
+    fn order(&self) -> (u64, &str) {
+        (self.received_at.tick_ms, &self.receipt_id)
+    }
+}
+
+fn latest_receipt(
+    config: &LoadSupportConfigV1,
+    boot: &str,
+) -> Result<Option<ReceivedLoadPressureSupportV1>, String> {
+    let entries = match fs::read_dir(&config.receipt_directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    // Stream one bounded record at a time. Only a verified receipt can set
+    // the high-water mark, regardless of directory order or previous boots.
+    let mut latest: Option<ReceivedLoadPressureSupportV1> = None;
+    let mut skipped = 0_u64;
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "json")
+            || !entry
+                .file_type()
+                .map_err(|error| error.to_string())?
+                .is_file()
+        {
+            continue;
+        }
+        let receipt = match read_receipt(&path) {
+            Ok(receipt) => receipt,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                skipped += 1;
+                continue;
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        if receipt.received_at.clock_id != boot
+            || latest
+                .as_ref()
+                .is_some_and(|prior| receipt.order() <= prior.order())
+        {
+            continue;
+        }
+        if verify_receipt(config, &receipt).is_err() {
+            skipped += 1;
+            continue;
+        }
+        latest = Some(receipt);
+    }
+    if skipped > 0 {
+        eprintln!("pulse-support-resolver: skipped {skipped} invalid receipt(s)");
+    }
+    Ok(latest)
 }
 
 fn verify_envelope(
@@ -730,7 +761,7 @@ fn occurrence_path(directory: &Path, acquisition_id: &str) -> PathBuf {
 }
 
 fn read_envelope(path: &Path) -> Result<SignedLoadPressureEvidenceV1, String> {
-    let bytes = read_regular_bounded(path, 64 * 1_024)?;
+    let bytes = read_regular_bounded(path, 64 * 1_024).map_err(|error| error.to_string())?;
     let value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
     if canonical_bytes(&value)? != bytes {
         return Err("producer evidence is not exact canonical JSON".into());
@@ -738,11 +769,15 @@ fn read_envelope(path: &Path) -> Result<SignedLoadPressureEvidenceV1, String> {
     Ok(value)
 }
 
-fn read_receipt(path: &Path) -> Result<ReceivedLoadPressureSupportV1, String> {
-    let bytes = read_regular_bounded(path, 128 * 1_024)?;
-    let value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    if canonical_bytes(&value)? != bytes {
-        return Err("support receipt is not exact canonical JSON".into());
+fn read_receipt(path: &Path) -> std::io::Result<ReceivedLoadPressureSupportV1> {
+    use std::io::{Error, ErrorKind::InvalidData};
+    let bytes = read_regular_bounded(path, MAX_RECEIPT_BYTES)?;
+    let value = serde_json::from_slice(&bytes).map_err(|error| Error::new(InvalidData, error))?;
+    if canonical_bytes(&value).map_err(|error| Error::new(InvalidData, error))? != bytes {
+        return Err(Error::new(
+            InvalidData,
+            "support receipt is not exact canonical JSON",
+        ));
     }
     Ok(value)
 }
@@ -755,8 +790,9 @@ fn read_signing_key(path: &Path) -> Result<SigningKey, String> {
     if metadata.mode() & 0o077 != 0 {
         return Err("producer signing key must not be accessible by group or others".into());
     }
-    let text = String::from_utf8(read_regular_bounded(path, 256)?)
-        .map_err(|_| "producer signing key is not UTF-8 hex".to_owned())?;
+    let text =
+        String::from_utf8(read_regular_bounded(path, 256).map_err(|error| error.to_string())?)
+            .map_err(|_| "producer signing key is not UTF-8 hex".to_owned())?;
     let bytes = decode_hex_exact(text.trim(), 32)?;
     Ok(SigningKey::from_bytes(
         bytes
@@ -767,42 +803,51 @@ fn read_signing_key(path: &Path) -> Result<SigningKey, String> {
 }
 
 fn read_fixed_source(path: &str) -> Result<String, String> {
-    String::from_utf8(read_regular_bounded(Path::new(path), MAX_SOURCE_BYTES)?)
-        .map_err(|_| format!("{path} is not UTF-8"))
+    String::from_utf8(
+        read_regular_bounded(Path::new(path), MAX_SOURCE_BYTES)
+            .map_err(|error| error.to_string())?,
+    )
+    .map_err(|_| format!("{path} is not UTF-8"))
 }
 
-fn read_regular_bounded(path: &Path, maximum: usize) -> Result<Vec<u8>, String> {
-    let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-        return Err(format!(
-            "{} must be a non-symlink regular file",
-            path.display()
+fn read_regular_bounded(path: &Path, maximum: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind::InvalidData};
+    if !fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(Error::new(
+            InvalidData,
+            format!("{} must be a non-symlink regular file", path.display()),
         ));
     }
     let limit = u64::try_from(maximum)
-        .map_err(|error| error.to_string())?
+        .map_err(Error::other)?
         .saturating_add(1);
     let mut bytes = Vec::new();
-    File::open(path)
-        .map_err(|error| error.to_string())?
-        .take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
+    File::open(path)?.take(limit).read_to_end(&mut bytes)?;
     if bytes.len() > maximum {
-        return Err(format!("{} exceeds its byte bound", path.display()));
+        return Err(Error::new(
+            InvalidData,
+            format!("{} exceeds its byte bound", path.display()),
+        ));
     }
     Ok(bytes)
 }
 
 fn write_create_new(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(path)
+    let parent = path.parent().ok_or("missing custody directory")?;
+    let directory = File::open(parent).map_err(|error| error.to_string())?;
+    // Named temps are created exclusively. They have no .json extension, so
+    // even an interrupted write is invisible to the receipt scan.
+    let mut file = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(mode))
+        .tempfile_in(parent)
         .map_err(|error| error.to_string())?;
     file.write_all(bytes).map_err(|error| error.to_string())?;
-    file.sync_all().map_err(|error| error.to_string())
+    file.as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    file.persist_noclobber(path)
+        .map_err(|error| error.to_string())?;
+    directory.sync_all().map_err(|error| error.to_string())
 }
 
 fn canonical_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
@@ -1028,6 +1073,139 @@ mod tests {
             tick_ms: Cell::new(tick + 1),
         };
         ingest_with(config, acquisition_id, &receiver_clock).expect("ingest")
+    }
+
+    #[test]
+    fn nq_host_profile_matches_compiled_evaluator() {
+        // NQ 6014b26482c63f0e3c94e7f8554f34dfe38810e0, nq-profiles/src/identity.rs.
+        // Inputs from host::MODULE.descriptor(), EVALUATOR_SOURCE_DIGEST and
+        // nq_protocol::HELPER_PROTOCOL_VERSION with NQ's locked workspace.
+        let preimage = serde_json::json!({
+            "schema": "nq.profile_semantic_id.v1",
+            "protocol_semantics_version": "nq.helper.v1",
+            "descriptor_digest": "sha256:c8c10fed1cc5598d953b4defbc98e8c106fc59e035c249d43681698a5c7b4ff9",
+            "evaluator_source_digest": "sha256:0e2c05b729d2436d98280dd22342181d3821060be6470e173df7fb851e21783c"
+        });
+        let (_root, mut config) = fixture();
+        assert_eq!(config.profile.digest, preimage["descriptor_digest"]);
+        config.profile_semantic_id = format!(
+            "sha256:{:x}",
+            Sha256::digest(canonical_bytes(&preimage).unwrap())
+        );
+        config.validate().expect("NQ host semantic identity");
+        config.profile_semantic_id =
+            "sha256:382b8dac14ef9353a3603757d60fc8fbc727e1bcaf088c9aab4bdf895d3f6ab1".into();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn week_of_five_minute_receipts_retains_history_and_selects_latest() {
+        let (_root, config) = fixture();
+        let reads = Cell::new(0);
+        let clock = FixedClock {
+            clock_id: "clock:boot-one",
+            tick_ms: Cell::new(0),
+        };
+        let week = 7 * 24 * 12;
+        for i in 1..=week {
+            let id = format!("support:{i}");
+            let tick = i * 300_000;
+            acquire(&config, &id, "0.50", tick, &reads);
+            if i == 1025 || i == week {
+                clock.tick_ms.set(tick + 2);
+                let support = resolve_with(&config, &query(&config), &clock).unwrap();
+                let latest =
+                    read_envelope(&occurrence_path(&config.outgoing_directory, &id)).unwrap();
+                assert_eq!(support.standing, QualifiedStandingV1::Current);
+                assert_eq!(support.evidence_refs, vec![latest.evidence.evidence_id]);
+                assert_eq!(
+                    fs::read_dir(&config.receipt_directory).unwrap().count() as u64,
+                    i
+                );
+            }
+        }
+        let prior = read_receipt(&occurrence_path(&config.receipt_directory, "support:1")).unwrap();
+        assert_eq!(
+            ingest_with(&config, "support:1", &clock).unwrap(),
+            prior.receipt_id
+        );
+    }
+
+    #[test]
+    fn previous_boot_and_torn_history_cannot_displace_current_support() {
+        let (_root, config) = fixture();
+        let reads = Cell::new(0);
+        acquire(&config, "support:old", "5.00", 700_000, &reads);
+        let torn = occurrence_path(&config.receipt_directory, "support:torn");
+        fs::write(&torn, b"{").unwrap();
+        let clock = FixedClock {
+            clock_id: "clock:boot-two",
+            tick_ms: Cell::new(10),
+        };
+        let resolve = || resolve_with(&config, &query(&config), &clock).unwrap();
+        assert_eq!(resolve().standing, QualifiedStandingV1::Unknown);
+        let source = FixedSource {
+            load: "0.50",
+            cpus: 2,
+            reads: &reads,
+        };
+        let id = produce_with(&config, "support:new", &source, &clock).unwrap();
+        ingest_with(&config, "support:new", &clock).unwrap();
+        let support = resolve();
+        assert_eq!(support.standing, QualifiedStandingV1::Current);
+        assert_eq!(support.evidence_refs, vec![id]);
+        assert!(write_create_new(&torn, b"replacement", 0o640).is_err());
+        assert_eq!(fs::read(torn).unwrap(), b"{");
+    }
+
+    #[test]
+    fn currentness_uses_the_observation_even_when_intake_is_recent() {
+        // /data/git/.lanes/constellation-audit-20261214/contracts/currentness-vectors.json
+        // SHA-256 dd9fc61176b1abd36edd86981632fb7a95457d47a40d20f49b959bd156fb2c16
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/currentness-vectors.json")).unwrap();
+        for case in vectors["cases"].as_array().unwrap() {
+            let (_root, mut config) = fixture();
+            let input = &case["in"];
+            let mut request = query(&config);
+            let now = 100_000_000;
+            let clock = FixedClock {
+                clock_id: "clock:test",
+                tick_ms: Cell::new(now),
+            };
+            if let Some(age) = input["source_age_s"].as_i64() {
+                let observed = now.checked_add_signed(-age * 1000).unwrap();
+                let pressure = input["judgment"] == "failing";
+                if pressure && input["contradiction"].is_null() {
+                    config.expected_diagnostic.expected_state = LoadPressureStateV1::Present;
+                }
+                let reads = Cell::new(0);
+                let source = FixedSource {
+                    load: if pressure { "5" } else { "1" },
+                    cpus: 2,
+                    reads: &reads,
+                };
+                clock.tick_ms.set(observed);
+                produce_with(&config, "observation", &source, &clock).unwrap();
+                clock.tick_ms.set(now.max(observed));
+                ingest_with(&config, "observation", &clock).unwrap();
+                clock.tick_ms.set(now);
+            }
+            if !input["refusal"].is_null() {
+                request.subject_id = "host:other".into();
+                request.query_id = object_id(&request, "query_id").unwrap();
+            }
+            let result = resolve_with(&config, &request, &clock);
+            let actual = match result.as_ref().map(|support| support.standing) {
+                Err(_) => "REFUSED",
+                Ok(QualifiedStandingV1::Current) => "CURRENT",
+                Ok(QualifiedStandingV1::Expired) => "STALE",
+                Ok(QualifiedStandingV1::Unknown) => "UNKNOWN",
+                Ok(QualifiedStandingV1::Contradictory) => "CONTRADICTORY",
+                other => panic!("unexpected standing {other:?}"),
+            };
+            assert_eq!(actual, case["expect"]["presentation"], "{}", case["id"]);
+        }
     }
 
     #[test]

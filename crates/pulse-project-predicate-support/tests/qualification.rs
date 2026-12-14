@@ -164,6 +164,77 @@ fn predecessor_schema_is_not_accepted_as_native_support() {
 }
 
 #[test]
+fn qualify_preserves_existing_output() {
+    check_existing_output("qualify");
+}
+
+#[test]
+fn replay_preserves_existing_output() {
+    check_existing_output("replay");
+}
+
+fn check_existing_output(command: &str) {
+    let f = Fixture::new(true);
+    let root = f._root.path();
+    write_json(&root.join("policy.json"), &f.policy).unwrap();
+    write_json(
+        &root.join("support.json"),
+        &f.evidence(12, "2026-08-25T12:00:10Z", "OK"),
+    )
+    .unwrap();
+    let run = |command: &str, output: &str| {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_pulse-project-predicate-support"));
+        process
+            .current_dir(root)
+            .arg(command)
+            .arg("--nq-executable")
+            .arg(&f.verifier)
+            .args([
+                "--policy",
+                "policy.json",
+                "--nq-receipt",
+                "receipt.json",
+                "--inventory",
+                "inventory.json",
+                "--catalog",
+                "catalog.json",
+                "--support-evidence",
+                "support.json",
+                "--output",
+                output,
+            ]);
+        if command == "qualify" {
+            process.args(["--at", "2026-08-25T12:01:00Z"]);
+        } else {
+            process.args(["--receipt", "prior.json"]);
+        }
+        process.output().unwrap()
+    };
+    let sentinel = root.join("sentinel.json");
+    fs::write(&sentinel, b"prior custody").unwrap();
+    let prior = run("qualify", "prior.json");
+    assert!(
+        prior.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prior.stderr)
+    );
+    if command == "replay" {
+        let replay = run(command, "result.json");
+        assert!(
+            replay.status.success(),
+            "{}",
+            String::from_utf8_lossy(&replay.stderr)
+        );
+    }
+    let result = run(command, "sentinel.json");
+    assert!(
+        !result.status.success(),
+        "{command} replaced existing output"
+    );
+    assert_eq!(fs::read(&sentinel).unwrap(), b"prior custody");
+}
+
+#[test]
 fn qualified_receipt_round_trips_as_valid_canonical_json() {
     let fixture = Fixture::new(true);
     let evidence = fixture.evidence(12, "2026-08-25T12:00:10Z", "FROBNICATED");
@@ -468,7 +539,7 @@ fn real_nq_sprocket_support_and_contradiction() {
     );
     let mut substituted: Value = read_json(&inventory).unwrap();
     substituted["concerns"][0]["observation"]["facts"]["queue"]["depth"] = json!(13);
-    write_json(&inventory, &substituted).unwrap();
+    fs::write(&inventory, serde_json::to_vec(&substituted).unwrap()).unwrap();
     assert_eq!(
         qualify(&policy, &nq, Some(&positive), "2026-08-25T12:01:00Z")
             .unwrap()

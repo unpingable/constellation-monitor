@@ -1,0 +1,18 @@
+{
+  "contract": "constellation-currentness-2026-12-14",
+  "fields": "accepted: bool|null(refused); contradiction: str|null; refusal: str|null; source_age_s: number|null (null = no source clock); collector_live: bool; max_age_s: number; judgment: ok|failing|null",
+  "cases": [
+    {"id": "fresh-accepted-ok", "in": {"accepted": true, "contradiction": null, "refusal": null, "source_age_s": 30, "collector_live": true, "max_age_s": 600, "judgment": "ok"}, "expect": {"presentation": "CURRENT", "may_show_payload": true, "may_show_healthy": true}},
+    {"id": "fresh-accepted-failing", "in": {"accepted": true, "contradiction": null, "refusal": null, "source_age_s": 30, "collector_live": true, "max_age_s": 600, "judgment": "failing"}, "expect": {"presentation": "CURRENT", "may_show_payload": true, "may_show_healthy": false}},
+    {"id": "live-collector-old-source", "in": {"accepted": true, "contradiction": null, "refusal": null, "source_age_s": 79200, "collector_live": true, "max_age_s": 600, "judgment": "ok"}, "expect": {"presentation": "STALE", "may_show_payload": "last-known-only", "may_show_healthy": false}},
+    {"id": "fresh-scrape-no-source-clock", "in": {"accepted": true, "contradiction": null, "refusal": null, "source_age_s": null, "collector_live": true, "max_age_s": 600, "judgment": "ok"}, "expect": {"presentation": "UNKNOWN", "may_show_payload": false, "may_show_healthy": false}},
+    {"id": "future-source-clock", "in": {"accepted": true, "contradiction": null, "refusal": null, "source_age_s": -3600, "collector_live": true, "max_age_s": 600, "judgment": "ok"}, "expect": {"presentation": "CONTRADICTORY", "may_show_payload": false, "may_show_healthy": false}},
+    {"id": "binding-refused-raw-active", "in": {"accepted": null, "contradiction": null, "refusal": "subject_mismatch", "source_age_s": 10, "collector_live": true, "max_age_s": 600, "judgment": "ok"}, "expect": {"presentation": "REFUSED", "may_show_payload": false, "may_show_healthy": false}},
+    {"id": "contradictory-fresh", "in": {"accepted": true, "contradiction": "postcondition_failed", "refusal": null, "source_age_s": 10, "collector_live": true, "max_age_s": 600, "judgment": "failing"}, "expect": {"presentation": "CONTRADICTORY", "may_show_payload": false, "may_show_healthy": false}},
+    {"id": "collector-dead", "in": {"accepted": true, "contradiction": null, "refusal": null, "source_age_s": 30, "collector_live": false, "max_age_s": 600, "judgment": "ok"}, "expect": {"presentation": "CURRENT", "may_show_payload": true, "may_show_healthy": true, "note": "collector loss is its own condition (observer-loss), reported separately; it does not by itself make fresh source evidence stale"}}
+  ],
+  "sites": {"rule": "site is in every selector and join key", "vector": [
+    {"A": {"fresh": true, "state": "clear"}, "B": {"fresh": false, "state": "unknown"}, "expect": {"A": "clear", "B": "stale"}},
+    {"A": {"fresh": true, "state": "clear"}, "B": {"fresh": true, "state": "failing"}, "expect": {"A": "clear", "B": "failing"}}
+  ]}
+}

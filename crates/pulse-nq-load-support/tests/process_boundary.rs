@@ -8,8 +8,8 @@ use pulse_nq_load_support::{
     CONFIG_SCHEMA, ExpectedDiagnosticV1, LoadPressureStateV1, LoadSupportConfigV1, PROFILE_DIGEST,
     PROFILE_ID, PROFILE_SEMANTIC_ID, PROFILE_VERSION, PresentEvidenceQueryV1,
     QUALIFIED_SUPPORT_SCHEMA, QUESTION_DIGEST, QUESTION_ID, QUESTION_VERSION, QualifiedStandingV1,
-    QualifiedSupportV1, ReceivedLoadPressureSupportV1, SUPPORT_FAMILY, SemanticIdentityV1,
-    THRESHOLD_POLICY_DIGEST, THRESHOLD_POLICY_ID, THRESHOLD_POLICY_VERSION,
+    QualifiedSupportV1, ReceivedLoadPressureSupportV1, SUPPORT_FAMILY, SUPPORT_VALIDITY_MS,
+    SemanticIdentityV1, THRESHOLD_POLICY_DIGEST, THRESHOLD_POLICY_ID, THRESHOLD_POLICY_VERSION,
 };
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -128,6 +128,8 @@ fn real_roles_cross_the_process_boundary_without_resolver_generation() {
         0
     );
 
+    let torn = config.receipt_directory.join("old.json");
+    fs::write(&torn, b"{").unwrap();
     let intake = Command::new(binary)
         .args([
             "ingest",
@@ -143,12 +145,10 @@ fn real_roles_cross_the_process_boundary_without_resolver_generation() {
         "{}",
         String::from_utf8_lossy(&intake.stderr)
     );
-    assert_eq!(
-        fs::read_dir(&config.receipt_directory)
-            .expect("receipts")
-            .count(),
-        1
-    );
+    let receipt_path = config
+        .receipt_directory
+        .join(format!("sha256-{:x}.json", Sha256::digest(acquisition_id)));
+    assert_eq!(fs::read_dir(&config.receipt_directory).unwrap().count(), 2);
 
     let resolver = root.path().join("pulse-support-resolver");
     symlink(binary, &resolver).expect("resolver role link");
@@ -172,6 +172,7 @@ fn real_roles_cross_the_process_boundary_without_resolver_generation() {
         .env("PULSE_LOAD_SUPPORT_CONFIG", &config_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("resolver process");
     child
@@ -181,14 +182,11 @@ fn real_roles_cross_the_process_boundary_without_resolver_generation() {
         .write_all(&serde_jcs::to_vec(&query).expect("query"))
         .expect("write query");
     let output = child.wait_with_output().expect("resolver output");
-    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("skipped 1 invalid receipt"), "{stderr}");
+    assert_eq!(fs::read(&torn).unwrap(), b"{");
     let support: QualifiedSupportV1 = serde_json::from_slice(&output.stdout).expect("support");
-    let receipt_path = fs::read_dir(&config.receipt_directory)
-        .expect("receipts")
-        .next()
-        .expect("one receipt")
-        .expect("receipt entry")
-        .path();
     let receipt_bytes = fs::read(receipt_path).expect("native receipt");
     eprintln!(
         "native receiver receipt: {}",
@@ -212,7 +210,12 @@ fn real_roles_cross_the_process_boundary_without_resolver_generation() {
             assert!(support.contradiction_refs.is_empty());
             let expiry = support.expiry.as_ref().expect("current expiry");
             assert_eq!(expiry.clock_id, receipt.received_at.clock_id);
-            assert_eq!(expiry.tick, receipt.expiry_tick_ms);
+            assert_eq!(
+                expiry.tick,
+                receipt
+                    .expiry_tick_ms
+                    .min(evidence.observed_at.tick_ms + SUPPORT_VALIDITY_MS + 1)
+            );
         }
         LoadPressureStateV1::Present => {
             assert_eq!(support.standing, QualifiedStandingV1::Contradictory);

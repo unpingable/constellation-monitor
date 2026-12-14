@@ -791,5 +791,21 @@ pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String>
 pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let mut bytes = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
     bytes.push(b'\n');
-    std::fs::write(path, bytes).map_err(|error| error.to_string())
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let directory = File::open(parent).map_err(|error| error.to_string())?;
+    // Preserve ordinary output permissions under the caller's umask. Publish
+    // complete bytes without replacing a concurrent writer's receipt.
+    let mut file = tempfile::Builder::new()
+        .make_in(parent, |temp| File::create_new(temp))
+        .map_err(|error| error.to_string())?;
+    file.write_all(&bytes).map_err(|error| error.to_string())?;
+    file.as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    file.persist_noclobber(path)
+        .map_err(|error| error.to_string())?;
+    directory.sync_all().map_err(|error| error.to_string())
 }
