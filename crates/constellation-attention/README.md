@@ -7,8 +7,16 @@ constellation-attention evaluate --config FILE [--dry-run] [--now RFC3339]
 constellation-attention state --config FILE
 constellation-attention reset-clock --config FILE
 constellation-attention rules
+constellation-attention escalation-registry
 constellation-attention check-config --config FILE
 ```
+
+`escalation-registry` prints the compiled anchors, their components and their
+response classes in `nq.escalation_registry.v1`. Cartography uses this output
+when rendering an escalation policy, and NQ uses it for
+`notification policy --check-registry`. The command reads no configuration
+or delivery state. The export includes disabled anchors for policy
+compatibility. The selected site's policy owns routing and authorization.
 
 `evaluate` reads the configured inputs, turns them into present / clear /
 unknown observations per condition, applies the closed rule registry's
