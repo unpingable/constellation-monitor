@@ -1,0 +1,13 @@
+{
+  "schema": "constellation.journey/v1",
+  "journey": "workbench-explore",
+  "service": "workbench",
+  "vantage": "local-fixture",
+  "origin": "http://127.0.0.1:8420",
+  "deadline_seconds": 15,
+  "max_body_bytes": 524288,
+  "steps": [
+    {"id": "workspace", "path": "/explore.html", "html_ids": ["query-tabs", "query-form", "results", "source-summary"]},
+    {"id": "incident_query", "kind": "workbench_query"}
+  ]
+}

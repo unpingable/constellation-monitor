@@ -1,0 +1,10 @@
+[Unit]
+Description=Schedule the Constellation service journey %i
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00
+AccuracySec=10s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

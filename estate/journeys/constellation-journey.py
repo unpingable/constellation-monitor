@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""Run one bounded, declared service journey and publish node_exporter gauges."""
+
+import argparse
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime
+import fcntl
+import hashlib
+from html.parser import HTMLParser
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
+import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import sys
+from tempfile import NamedTemporaryFile
+import time
+from urllib.parse import SplitResult, urlsplit
+
+
+TOKEN = re.compile(r"[a-z][a-z0-9_-]{0,62}", re.ASCII)
+STEP_PATH = re.compile(r"/(?!/)[!-~]*", re.ASCII)
+POINTER = re.compile(r"(?:/(?:[^~/]|~[01])*)*")
+MAX_BYTES = 1 << 20
+MAX_CONFIG = 16 << 10
+MAX_STEPS = 8
+OUTCOMES = ("success", "feature_failure", "timeout", "transport_failure",
+            "authentication_failure", "runner_failure", "skipped")
+DATA_STATES = ("current", "stale", "unknown", "unavailable", "unconfigured", "not_checked")
+HEADER = "# constellation.journey_history/v1 "
+WORKBENCH_PATH = "/api/explore"
+WORKBENCH_QUERY = json.dumps({"sql": "SELECT incident_id FROM incidents ORDER BY incident_id LIMIT 1"}).encode()
+INCIDENT_ID = re.compile(r"inc-[0-9a-f]{8}(?:-[0-9]+)?", re.ASCII)
+MISSING = object()
+
+
+@dataclass(frozen=True)
+class Definition:
+    identity: str
+    service: str
+    vantage: str
+    origin: SplitResult
+    deadline: float
+    max_body_bytes: int
+    held: bool
+    steps: list[dict]
+    digest: str
+
+
+@dataclass(frozen=True)
+class Result:
+    outcome: str
+    duration: float = 0
+    data_state: str = "not_checked"
+    data_age: float | None = None
+    detail: str = ""
+
+
+class SemanticFailure(Exception):
+    """A fixed failure code suitable for the operator's journal."""
+
+
+def reject_constant(_):
+    raise ValueError("unsupported JSON constant")
+
+
+def unique_keys(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return value
+
+
+def read_json(data):
+    return json.loads(data, object_pairs_hook=unique_keys, parse_constant=reject_constant)
+
+
+def closed_object(value, fields, required=()):
+    if not isinstance(value, dict) or value.keys() - set(fields) or set(required) - value.keys():
+        raise ValueError("unexpected or missing configuration field")
+
+
+def finite_number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def between(value, minimum, maximum):
+    return finite_number(value) and minimum <= value <= maximum
+
+
+def is_token(value):
+    return isinstance(value, str) and TOKEN.fullmatch(value) is not None
+
+
+def is_pointer(value):
+    return isinstance(value, str) and len(value) <= 200 and POINTER.fullmatch(value) is not None
+
+
+def is_path(value):
+    return (isinstance(value, str) and len(value) <= 1024 and STEP_PATH.fullmatch(value)
+            and not set(value) & {"#", "\\"})
+
+
+def validate_step(value):
+    closed_object(value, ("id", "path", "status", "location", "json_equals", "html_ids", "freshness", "kind"), ("id",))
+    if not is_token(value["id"]) or value["id"] == "overall":
+        raise ValueError("invalid step identity")
+    kind = value.get("kind", "get")
+    if kind == "workbench_query":
+        closed_object(value, ("id", "kind", "json_equals", "freshness"))
+    elif kind != "get" or not is_path(value.get("path")):
+        raise ValueError("invalid origin-relative request target")
+    status = value.get("status", 200)
+    if type(status) is not int or not 200 <= status <= 599 or status in (401, 407):
+        raise ValueError("invalid expected HTTP status")
+    if "location" in value and (not 300 <= status < 400 or not is_path(value["location"])):
+        raise ValueError("invalid expected redirect location")
+    equality = value.get("json_equals", {})
+    if not isinstance(equality, dict) or len(equality) > 12 or any(not is_pointer(key) for key in equality):
+        raise ValueError("invalid JSON assertion pointer")
+    if "freshness" in value:
+        freshness = value["freshness"]
+        closed_object(freshness, ("timestamp", "max_age_seconds"), ("timestamp", "max_age_seconds"))
+        if not is_pointer(freshness["timestamp"]) or not between(freshness["max_age_seconds"], 1, 31_536_000):
+            raise ValueError("invalid data freshness objective")
+    if "html_ids" in value:
+        ids = value["html_ids"]
+        if ("json_equals" in value or "freshness" in value or not isinstance(ids, list)
+                or not 1 <= len(ids) <= 12 or any(not is_token(item) for item in ids)):
+            raise ValueError("invalid HTML id assertions")
+
+
+def definition(path, instance):
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_CONFIG + 1)
+    if len(raw) > MAX_CONFIG:
+        raise ValueError("configuration exceeds byte budget")
+    value = read_json(raw)
+    fields = ("schema", "journey", "service", "vantage", "origin", "deadline_seconds", "max_body_bytes", "steps")
+    closed_object(value, (*fields, "held"), fields)
+    if value["schema"] != "constellation.journey/v1" or value["journey"] != instance:
+        raise ValueError("unexpected journey schema or identity")
+    if not all(is_token(value[key]) for key in ("journey", "service", "vantage")):
+        raise ValueError("invalid journey, service or vantage identity")
+    host = value["origin"]
+    if not isinstance(host, str) or not re.fullmatch(r"https?://[0-9A-Za-z._:\[\]-]+/?", host):
+        raise ValueError("invalid authority for journey origin")
+    origin = urlsplit(host)
+    if not origin.hostname or origin.port == 0:
+        raise ValueError("invalid journey origin hostname or port")
+    deadline, cap, held = value["deadline_seconds"], value["max_body_bytes"], value.get("held", False)
+    if not between(deadline, 0.1, 30) or type(cap) is not int or not 1 <= cap <= MAX_BYTES or type(held) is not bool:
+        raise ValueError("invalid request budget or hold setting")
+    steps = value["steps"]
+    if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_STEPS:
+        raise ValueError("invalid journey step count")
+    for step in steps:
+        validate_step(step)
+    if len({step["id"] for step in steps}) != len(steps):
+        raise ValueError("duplicate journey step identity")
+    # Compare exact settings and ignore whitespace or object field reordering.
+    digest = hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    return Definition(instance, value["service"], value["vantage"], origin, deadline, cap, held, steps, digest)
+
+
+def pointer(document, target):
+    for part in target.split("/")[1:]:
+        part = part.replace("~1", "/").replace("~0", "~")
+        if isinstance(document, dict):
+            document = document.get(part, MISSING)
+        elif isinstance(document, list) and re.fullmatch(r"0|[1-9][0-9]{0,7}", part):
+            index = int(part)
+            document = document[index] if index < len(document) else MISSING
+        else:
+            return MISSING
+    return document
+
+
+class ElementIDs(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.ids = set()
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in ("script", "template", "style"):
+            self.ids.update(value for name, value in attrs if name == "id")
+
+
+def source_age(value, limit, now):
+    try:
+        if isinstance(value, str):
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            value = parsed.timestamp() if parsed.tzinfo is not None else MISSING
+        if not finite_number(value) or value <= 0 or value > now + 5:
+            return "unknown", None
+    except (OSError, ValueError, OverflowError):
+        return "unknown", None
+    age = max(0, now - value)
+    return ("stale" if age > limit else "current"), age
+
+
+def workbench_state(document):
+    # The selected ID must agree with the Workbench-owned list of pivotable incidents.
+    rows = pointer(document, "/rows")
+    if (pointer(document, "/schema") != "workbench-explore/v2"
+            or pointer(document, "/columns") != ["incident_id"]
+            or pointer(document, "/truncated") is not False or not isinstance(rows, list)
+            or len(rows) > 1 or any(not isinstance(row, list) or len(row) != 1
+                                    or not isinstance(row[0], str) or not INCIDENT_ID.fullmatch(row[0]) for row in rows)
+            or pointer(document, "/incident_ids") != [row[0] for row in rows]):
+        raise SemanticFailure("workbench_query_contract")
+    snapshot = pointer(document, "/snapshot")
+    if not isinstance(snapshot, dict) or not {"source_error", "freshness", "mode", "owner_read_at", "sync_at"} <= snapshot.keys():
+        raise SemanticFailure("workbench_source_disclosure_missing")
+    freshness, error = snapshot["freshness"], snapshot["source_error"]
+    if not isinstance(freshness, str) or (error is not None and not isinstance(error, str)):
+        raise SemanticFailure("workbench_source_disclosure_invalid")
+    if error is not None:
+        return "unconfigured" if error == "ValueError: incident source not configured" else "unavailable"
+    if freshness == "recent":
+        return "current"
+    if freshness == "stale":
+        return "stale"
+    if freshness in ("inspection stale / unknown", "last-known export; current sync unknown"):
+        return "unknown"
+    return "unknown" if freshness == "unknown" else "unavailable"
+
+
+def request_timeout(*_):
+    raise TimeoutError("journey request deadline")
+
+
+def request(spec, step, timeout):
+    workbench = step.get("kind") == "workbench_query"
+    expect_json = workbench or "json_equals" in step or "freshness" in step
+    expect_html = "html_ids" in step
+    accept = "application/json" if expect_json else "text/html" if expect_html else "*/*"
+    headers = {"Accept": accept, "User-Agent": "ConstellationJourney/1"}
+    if workbench:
+        headers["Content-Type"] = "application/json"
+    origin = spec.origin
+    connector = HTTPSConnection if origin.scheme == "https" else HTTPConnection
+    # The socket timeout handles individual operations. The real-time alarm also
+    # bounds a peer that dribbles bytes and a blocking resolver.
+    signal.setitimer(signal.ITIMER_REAL, timeout)
+    try:
+        with closing(connector(origin.hostname, origin.port, timeout=timeout)) as client:
+            if workbench:
+                client.request("POST", WORKBENCH_PATH, body=WORKBENCH_QUERY, headers=headers)
+            else:
+                client.request("GET", step["path"], headers=headers)
+            with client.getresponse() as response:
+                if response.status in (401, 407) or (response.status == 403 and step.get("status") != 403):
+                    return "authentication_failure", "not_checked", None, "http_access_refused"
+                if response.status != step.get("status", 200):
+                    raise SemanticFailure("unexpected_http_status")
+                if "location" in step and response.getheader("Location") != step["location"]:
+                    raise SemanticFailure("unexpected_redirect_location")
+                if not (expect_json or expect_html):
+                    return "success", "not_checked", None, "verified_http_status"
+                media = (response.getheader("Content-Type") or "").partition(";")[0].strip().lower()
+                if media != accept or response.getheader("Content-Encoding", "identity").lower() != "identity":
+                    raise SemanticFailure("unexpected_response_media")
+                body = response.read(spec.max_body_bytes + 1)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    if len(body) > spec.max_body_bytes:
+        raise SemanticFailure("response_exceeds_byte_budget")
+    try:
+        if expect_html:
+            page = ElementIDs()
+            page.feed(body.decode("utf-8"))
+            page.close()
+            if not set(step["html_ids"]) <= page.ids:
+                raise SemanticFailure("missing_workspace_controls")
+            return "success", "not_checked", None, "verified_html"
+        doc = read_json(body)
+        for path, expected in step.get("json_equals", {}).items():
+            observed = pointer(doc, path)
+            if observed is MISSING or json.dumps(observed, sort_keys=True) != json.dumps(expected, sort_keys=True):
+                raise SemanticFailure("json_assertion_failed")
+        state = workbench_state(doc) if workbench else "not_checked"
+        age = None
+        if "freshness" in step and state in ("not_checked", "current", "stale", "unknown"):
+            objective = step["freshness"]
+            observed, age = source_age(pointer(doc, objective["timestamp"]), objective["max_age_seconds"], time.time())
+            if state in ("not_checked", "current") or observed == "stale":
+                state = observed
+        return "success", state, age, "verified_json"
+    except (UnicodeError, ValueError, RecursionError) as error:
+        raise SemanticFailure("invalid_response_structure") from error
+
+
+def attempt(spec, acquire=request):
+    started = time.monotonic()
+    results = {}
+    if spec.held:
+        return {step: Result("skipped", detail="declared_hold") for step in ("overall", *(s["id"] for s in spec.steps))}
+    for step in spec.steps:
+        began = time.monotonic()
+        remaining = spec.deadline - (began - started)
+        if remaining <= 0:
+            results[step["id"]] = Result("skipped", detail="journey_deadline_elapsed")
+            continue
+        state, age = "not_checked", None
+        try:
+            outcome, state, age, detail = acquire(spec, step, remaining)
+        except SemanticFailure as error:
+            outcome, detail = "feature_failure", str(error)
+        except TimeoutError:
+            outcome, detail = "timeout", "request_deadline_elapsed"
+        except PermissionError:
+            outcome, detail = "runner_failure", "request_permission_denied"
+        except (OSError, HTTPException):
+            outcome, detail = "transport_failure", "request_transport_failed"
+        except Exception:
+            outcome, detail = "runner_failure", "unexpected_runner_error"
+        results[step["id"]] = Result(outcome, time.monotonic() - began, state, age, detail)
+    failed = next(((step, item.outcome) for step, item in results.items() if item.outcome != "success"), None)
+    outcome, detail = (failed[1], failed[0]) if failed else ("success", "all_steps_verified")
+    if outcome == "skipped":
+        outcome = "timeout"
+    results["overall"] = Result(outcome, time.monotonic() - started, detail=detail)
+    return results
+
+
+def history(path, spec, now):
+    try:
+        with path.open(encoding="utf-8") as stream:
+            first = stream.readline(MAX_CONFIG)
+        if not first.startswith(HEADER):
+            return {}
+        saved = read_json(first.removeprefix(HEADER))
+        if saved["digest"] != spec.digest:
+            return {}
+        steps = {"overall", *(step["id"] for step in spec.steps)}
+        if (not between(saved["first_attempt"], 1, saved["last_attempt"])
+                or not between(saved["last_attempt"], 1, now)
+                or type(saved["failures"]) is not int or not 0 <= saved["failures"] <= 2**53 - 1
+                or saved["success"].keys() != steps
+                or any(not between(stamp, 0, saved["last_attempt"]) for stamp in saved["success"].values())):
+            return {}
+        return saved
+    except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+        return {}
+
+
+def publish(path, spec, results, now):
+    saved = history(path, spec, now)
+    first = saved.get("first_attempt", now)
+    failures = min(saved.get("failures", 0) + 1, 2**53 - 1) if results["overall"].outcome not in ("success", "skipped") else 0
+    success = {name: now if result.outcome == "success" else saved.get("success", {}).get(name, 0)
+               for name, result in results.items()}
+    common = f'journey="{spec.identity}",service="{spec.service}",vantage="{spec.vantage}"'
+    rows = {
+        "first_attempt_timestamp_seconds": [(common, first)],
+        "last_attempt_timestamp_seconds": [(common, now)],
+        "consecutive_failures": [(common, failures)],
+        "duration_seconds": [], "last_success_timestamp_seconds": [], "outcome": [], "data_state": [], "data_age_seconds": [],
+    }
+    for name, result in results.items():
+        labels = f'{common},step="{name}"'
+        rows["duration_seconds"].append((labels, result.duration))
+        rows["last_success_timestamp_seconds"].append((labels, success[name]))
+        rows["outcome"].extend((f'{labels},outcome="{outcome}"', int(result.outcome == outcome)) for outcome in OUTCOMES)
+        if name != "overall":
+            rows["data_state"].extend((f'{labels},state="{state}"', int(result.data_state == state)) for state in DATA_STATES)
+        if result.data_age is not None:
+            rows["data_age_seconds"].append((labels, result.data_age))
+    state = {"digest": spec.digest, "first_attempt": first, "last_attempt": now, "failures": failures, "success": success}
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, prefix=".journey-", delete=False) as stream:
+        pending = Path(stream.name)
+        try:
+            stream.write(HEADER + json.dumps(state, sort_keys=True) + "\n")
+            for name, series in rows.items():
+                metric = "constellation_journey_" + name
+                stream.write(f"# TYPE {metric} gauge\n")
+                for labels, value in series:
+                    stream.write(f"{metric}{{{labels}}} {value}\n")
+            os.fchmod(stream.fileno(), 0o644)
+            stream.close()
+            pending.replace(path)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--instance", required=True, help="stable identity matching the declaration")
+    parser.add_argument("--config", required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--textfile", type=Path, help="existing node_exporter directory and journey-INSTANCE.prom filename")
+    mode.add_argument("--check-config", action="store_true", help="validate without contacting the service")
+    args = parser.parse_args(argv)
+    try:
+        spec = definition(args.config, args.instance)
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+        print("journey: runner_failure (invalid_or_unreadable_definition)", file=sys.stderr)
+        return 2
+    if args.check_config:
+        print(f"{spec.identity}: valid configuration")
+        return 0
+    if args.textfile.name != f"journey-{spec.identity}.prom":
+        print("journey: runner_failure (unexpected_textfile_name)", file=sys.stderr)
+        return 2
+    signal.signal(signal.SIGALRM, request_timeout)
+    try:
+        # Hold the lock across observation and replacement so an earlier attempt
+        # cannot race with a later attempt and overwrite its history.
+        with args.textfile.with_suffix(".lock").open("a", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            results = attempt(spec)
+            publish(args.textfile, spec, results, time.time())
+    except BlockingIOError:
+        print("journey: runner_failure (another_attempt_running)", file=sys.stderr)
+        return 2
+    except OSError:
+        print("journey: runner_failure (textfile_unavailable)", file=sys.stderr)
+        return 2
+    for name, result in results.items():
+        print(f"{name}: {result.outcome} ({result.detail})")
+    return int(results["overall"].outcome not in ("success", "skipped"))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
