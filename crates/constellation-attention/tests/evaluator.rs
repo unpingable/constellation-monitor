@@ -1107,13 +1107,17 @@ fn rules_lists_the_closed_registry() {
             "sqlite-health",
             "service-not-doing-its-job",
             "remediation-journal-critical",
+            "service-endpoint-unavailable",
             "metric-alert-firing",
             "evaluator-input-unavailable",
             "docket-unsettled",
             "ag-executor-unavailable",
         ]
     );
-    assert_eq!(value["rules"][12]["disabled"], "input not deployed");
+    let rules = value["rules"].as_array().unwrap();
+    let rule = |id| rules.iter().find(|rule| rule["id"] == id).unwrap();
+    assert_eq!(rule("docket-unsettled")["disabled"], "input not deployed");
+    assert_eq!(rule("service-endpoint-unavailable")["page_allowed"], false);
 }
 
 #[test]
@@ -4922,6 +4926,202 @@ fn metric_alerts_harness() -> Harness {
         path.display()
     ));
     harness
+}
+
+fn endpoint_id(service: &str) -> String {
+    format!("constellation:reference:service:service-endpoint-unavailable:{service}")
+}
+
+fn write_endpoints(
+    h: &Harness,
+    at: i64,
+    modes: &[(&str, &str, Option<&str>)],
+    edit: impl Fn(&mut Value),
+) {
+    write_metric_alerts(h, at, |doc| {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        doc["policy_sha256"] = json!(digest);
+        doc["declared_policy_sha256"] = json!(digest);
+        doc["rules"] = json!(modes.iter().enumerate().map(|(i, (service, probe, code))| {
+            let counts = code.map_or_else(Vec::new, |code| vec![json!({
+                "site": "reference", "state": "firing", "value": code, "count": 1
+            })]);
+            json!({"name": format!("UnrelatedAlert{i}"), "file": "host-probes", "group": "probes",
+                "labels": {"attention": "true", "constellation_service": service, "probe": probe,
+                           "site": "reference", "constellation_value_codes": "v1"},
+                "state": if code.is_some() { "firing" } else { "inactive" }, "health": "ok",
+                "last_evaluation": rfc3339(at - 2), "instance_count": counts.len(),
+                "instances": [], "value_code_counts": counts, "last_series_fetched": 10
+            })
+        }).collect::<Vec<_>>());
+        edit(doc);
+    });
+}
+
+#[test]
+fn endpoint_folds_modes_and_holds_unavailable_evidence_until_clear() {
+    let h = metric_alerts_harness();
+    let id = endpoint_id("api");
+    for (offset, http, tcp, observed) in [
+        (0, Some("1"), Some("2"), "present"),
+        (90, Some("1"), Some("2"), "present"),
+        (120, None, Some("2"), "unknown"),
+        (150, None, Some("1"), "unknown"),
+        (180, None, None, "clear"),
+        (480, None, None, "clear"),
+    ] {
+        write_endpoints(
+            &h,
+            T0 + offset,
+            &[
+                ("api", "http", http),
+                ("api", "tcp", tcp),
+                ("other", "tcp", None),
+            ],
+            |doc| {
+                if offset == 150 {
+                    doc["rules"][1]["state"] = json!("pending");
+                    doc["rules"][1]["value_code_counts"][0]["state"] = json!("pending");
+                }
+            },
+        );
+        let report = h.evaluate(T0 + offset);
+        assert_eq!(condition(&report, &id).unwrap()["observation"], observed);
+        assert_eq!(
+            condition(&report, &endpoint_id("other")).unwrap()["observation"],
+            "clear"
+        );
+        assert!(
+            !report["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["rule"] == "metric-alert-firing")
+        );
+        if offset == 90 {
+            assert!(
+                intents(&report).iter().any(|(key, role, action)| key == &id
+                    && role == "notice"
+                    && action == "trigger")
+            );
+        }
+        if offset == 120 || offset == 150 {
+            assert!(
+                !intents(&report)
+                    .iter()
+                    .any(|(key, _, action)| key == &id && action == "resolve")
+            );
+        }
+        if offset == 150 {
+            assert_eq!(
+                condition(&report, &id).unwrap()["reference"]["probes"][1]["pending_recovery"],
+                true
+            );
+        }
+        if offset == 480 {
+            assert!(
+                intents(&report)
+                    .iter()
+                    .any(|(key, _, action)| key == &id && action == "resolve")
+            );
+        }
+    }
+}
+
+#[test]
+fn endpoint_refuses_conflicting_identity_and_requires_policy_custody() {
+    let h = metric_alerts_harness();
+    for (offset, edit) in [
+        (0, "none"),
+        (90, "none"),
+        (120, "foreign"),
+        (180, "missing-pin"),
+        (240, "duplicate"),
+    ] {
+        let code = (offset <= 90).then_some("1");
+        write_endpoints(
+            &h,
+            T0 + offset,
+            &[("api", "http", code), ("api", "tcp", None)],
+            |doc| match edit {
+                "foreign" => doc["rules"][1]["labels"]["site"] = json!("elsewhere"),
+                "missing-pin" => doc["declared_policy_sha256"] = Value::Null,
+                "duplicate" => {
+                    let duplicate = doc["rules"][1].clone();
+                    doc["rules"].as_array_mut().unwrap().push(duplicate);
+                }
+                _ => {}
+            },
+        );
+        let report = h.evaluate(T0 + offset);
+        assert_eq!(
+            condition(&report, &endpoint_id("api")).unwrap()["observation"],
+            if offset <= 90 { "present" } else { "unknown" }
+        );
+    }
+}
+
+#[test]
+fn endpoint_retirement_resolves_without_observing_recovery() {
+    let mut h = metric_alerts_harness();
+    for offset in [0, 90] {
+        write_endpoints(&h, T0 + offset, &[("api", "tcp", Some("1"))], |_| {});
+        h.evaluate(T0 + offset);
+    }
+    let estate = h.path("estate.json");
+    h.raw(&format!(
+        "[inputs.estate]\npath = {estate:?}\nretired_services = [\"api\"]\n"
+    ));
+    write_estate(&h, T0 + 120, &[("other", "OK", "running")]);
+    write_endpoints(&h, T0 + 120, &[("other", "tcp", None)], |_| {});
+    let report = h.evaluate(T0 + 120);
+    assert_eq!(
+        condition(&report, &endpoint_id("api")).unwrap()["observation"],
+        "removed"
+    );
+    assert!(
+        intents(&report)
+            .iter()
+            .any(|(key, _, action)| key == &endpoint_id("api") && action == "resolve")
+    );
+}
+
+#[test]
+fn endpoint_notice_names_failed_modes_and_only_safe_loopback_details() {
+    for (url, shown) in [
+        ("https://[::1]:8443/health", true),
+        ("http://127.0.0.1/health?token=fixture-secret", false),
+    ] {
+        let h = metric_alerts_harness();
+        for offset in [0, 90] {
+            write_endpoints(
+                &h,
+                T0 + offset,
+                &[("api", "http", Some("1")), ("api", "tcp", Some("2"))],
+                |doc| {
+                    doc["rules"][0]["instances"] = json!([{"state":"firing", "value":"1",
+                    "labels":{"site":"reference", "instance":url}}]);
+                },
+            );
+            let report = h.evaluate(T0 + offset);
+            if offset == 90 {
+                let row = report["intents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|i| i["condition_id"] == endpoint_id("api"))
+                    .unwrap();
+                let submitted: Value = serde_json::from_slice(
+                    &h.submitted_intent(row["notification_id"].as_str().unwrap()),
+                )
+                .unwrap();
+                let summary = submitted["summary"].as_str().unwrap();
+                assert!(summary.contains("The HTTP endpoint for service api is unavailable"));
+                assert_eq!(summary.contains(url), shown);
+                assert!(!summary.contains("fixture-secret"));
+            }
+        }
+    }
 }
 
 #[test]

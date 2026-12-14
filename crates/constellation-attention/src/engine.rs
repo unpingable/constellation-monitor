@@ -1338,16 +1338,36 @@ fn rejected_note(report: &InputReport) -> String {
         .join("; ")
 }
 
-/// An NQ-status condition whose target the operator listed in
-/// `[inputs.nq_status] retired_targets`.
+/// An exact condition obligation retired in its owning input declaration.
 fn retired_target(config: &Config, condition: &ConditionState) -> bool {
+    let Some(target) = &condition.key.target_class else {
+        return false;
+    };
+    let metric_input = config
+        .inputs
+        .metric_alerts
+        .as_ref()
+        .filter(|input| condition.input_label == input.label);
+    if condition.key.rule == "metric-alert-firing"
+        && condition.key.component == "host_posture"
+        && metric_input.is_some_and(|input| input.retired_targets.contains(target))
+    {
+        return true;
+    }
+    if condition.key.component == "service"
+        && ((condition.key.rule == "service-not-doing-its-job"
+            && condition.input_label == crate::inputs::ESTATE_LABEL)
+            || (condition.key.rule == "service-endpoint-unavailable" && metric_input.is_some()))
+        && config
+            .inputs
+            .estate
+            .as_ref()
+            .is_some_and(|input| input.retired_services.contains(target))
+    {
+        return true;
+    }
     config.inputs.nq_status.as_ref().is_some_and(|input| {
-        condition.input_label == input.label
-            && condition
-                .key
-                .target_class
-                .as_ref()
-                .is_some_and(|target| input.retired_targets.contains(target))
+        condition.input_label == input.label && input.retired_targets.contains(target)
     })
 }
 

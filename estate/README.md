@@ -86,6 +86,13 @@ alert under a drifted definition set from one under the declared set. The
 shared vector `fixtures/vmalert-rules-runtime-v1.json` is consumed by
 `test_metric_alerts.py` and by the evaluator's tests.
 
+For per-service TCP, HTTP and TLS endpoint rules, use the build capability
+`service_endpoint_conditions_v1` and the same `--declared` policy as the site
+render. The collector keeps each mode's complete value-code counts even when
+it truncates instance details. To check the declared site and static service
+identities before installation, run `metric-alerts-collect.py --check-targets
+--declared POLICY --site SITE`. See [endpoint conditions](../docs/ATTENTION.md#service-endpoint-unavailable).
+
 ## Authored service declarations
 
 Author one TOML file per service and render it into the estate registry before

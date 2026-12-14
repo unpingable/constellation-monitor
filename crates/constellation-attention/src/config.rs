@@ -229,6 +229,9 @@ pub struct Inputs {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EstateInput {
+    /// Exact operator-retired service obligations in the previous registry.
+    #[serde(default)]
+    pub retired_services: Vec<String>,
     /// JSON file written by `constellation-estate-collect`.
     pub path: PathBuf,
     /// The document's `generated_at` must be at most this old.
@@ -246,6 +249,8 @@ const fn default_estate_age() -> i64 {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MetricAlertsInput {
+    #[serde(default)]
+    pub retired_targets: Vec<String>,
     /// Input label (`evaluator-input-unavailable` target prefix).
     #[serde(default = "default_metric_alerts_label")]
     pub label: String,
@@ -551,6 +556,7 @@ impl Config {
         if let Some(input) = &self.inputs.estate {
             absolute("inputs.estate.path", &input.path)?;
             age("inputs.estate.max_age_seconds", input.max_age_seconds)?;
+            validate_retired_targets("inputs.estate.retired_services", &input.retired_services)?;
         }
         if let Some(input) = &self.inputs.metric_alerts {
             label(&input.label)?;
@@ -562,6 +568,10 @@ impl Config {
             age(
                 "inputs.metric_alerts.max_evaluation_age_seconds",
                 input.max_evaluation_age_seconds,
+            )?;
+            validate_retired_targets(
+                "inputs.metric_alerts.retired_targets",
+                &input.retired_targets,
             )?;
             if let Some(sites) = &input.sites {
                 if sites.is_empty() || sites.len() > METRIC_ALERTS_MAX_SITES {
@@ -719,6 +729,17 @@ impl Config {
             InputKind::NotDeployed => false,
         }
     }
+}
+
+fn validate_retired_targets(label: &str, targets: &[String]) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for target in targets {
+        validate_token(label, target, 48)?;
+        if !seen.insert(target) {
+            return Err(format!("{label} lists {target:?} twice"));
+        }
+    }
+    Ok(())
 }
 
 fn absolute(label: &str, path: &Path) -> Result<(), String> {

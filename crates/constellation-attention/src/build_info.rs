@@ -15,7 +15,13 @@ pub const BUILD_INFO_SCHEMA: &str = "constellation.attention_build_info.v1";
 pub const REPORT_EXIT_FIELDS: &str = "report_exit_fields";
 /// Metric alert acquisition codes hold open episodes through unavailable evidence.
 pub const METRIC_VALUE_CODES_V1: &str = "metric_value_codes_v1";
-pub const CAPABILITIES: &[&str] = &[REPORT_EXIT_FIELDS, METRIC_VALUE_CODES_V1];
+/// Per-service notices for verified, statically declared endpoint probes.
+pub const SERVICE_ENDPOINT_CONDITIONS_V1: &str = "service_endpoint_conditions_v1";
+pub const CAPABILITIES: &[&str] = &[
+    REPORT_EXIT_FIELDS,
+    METRIC_VALUE_CODES_V1,
+    SERVICE_ENDPOINT_CONDITIONS_V1,
+];
 
 #[derive(Debug, Serialize)]
 pub struct BuildInformation {
@@ -78,7 +84,11 @@ mod tests {
         assert_eq!(value["registry"], REGISTRY_VERSION);
         assert_eq!(
             value["capabilities"],
-            serde_json::json!(["report_exit_fields", "metric_value_codes_v1"])
+            serde_json::json!([
+                "report_exit_fields",
+                "metric_value_codes_v1",
+                "service_endpoint_conditions_v1"
+            ])
         );
         let commit = value["source_commit"].as_str().unwrap();
         assert!(

@@ -318,7 +318,9 @@ def rule_state(rule, fault, now, max_age, site):
 
 
 def pending_endpoint_probe(probe, site):
-    if not isinstance(probe, dict) or probe.get('site') != site or probe.get('observation') != 'clear':
+    if not isinstance(probe, dict) or probe.get('site') != site:
+        return False
+    if probe.get('observation') != 'clear' and probe.get('pending_recovery') is not True:
         return False
     counts = probe.get('value_code_counts')
     return isinstance(counts, list) and any(
@@ -329,12 +331,17 @@ def pending_endpoint_probe(probe, site):
 
 def attention_condition_text(condition, site):
     observation = condition.get('observation', 'unknown')
-    if condition.get('rule') == 'service-endpoint-unavailable' and observation == 'clear':
-        observation = 'no firing endpoint alert'
+    if condition.get('rule') == 'service-endpoint-unavailable':
         reference = condition.get('reference')
         probes = reference.get('probes') if isinstance(reference, dict) else None
-        if isinstance(probes, list) and any(pending_endpoint_probe(probe, site) for probe in probes):
-            observation = 'endpoint detector pending'
+        if observation == 'clear':
+            observation = 'no firing endpoint alert'
+            if isinstance(probes, list) and any(pending_endpoint_probe(probe, site) for probe in probes):
+                observation = 'endpoint detector pending'
+        if observation == 'unknown' and isinstance(probes, list):
+            unknown = [probe for probe in probes if isinstance(probe, dict) and probe.get('observation') == 'unknown']
+            if unknown and all(pending_endpoint_probe(probe, site) for probe in unknown):
+                observation = 'endpoint detector pending'
     return '%s: %s' % (observation, condition.get('note', ''))
 
 

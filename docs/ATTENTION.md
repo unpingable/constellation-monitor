@@ -62,6 +62,7 @@ anchors marked (M) are below in this document.
 | `nightshift-recurrence-missing` | page | page | age 1800 s, then persists 300 s | `nightshift` | Nightshift input label | Nightshift store: newest `canonical_observation_cycles.updated_at` with `status = 'closed'` | (C) `nightshift-recurrence-missing` | Check `nightshift-*` timers; slow ticks see `nightshift-cycle-slow`. |
 | `sqlite-health` | notice | attention | persists 600 s | `nq` | saved-check reference | one `nq saved-check evaluate` document per reference: current `outcome` failed | (M) [`sqlite-health`](#sqlite-health) | Inspect the retained result and the named SQLite file. |
 | `metric-alert-firing` | notice | attention | persists 60 s | `host_posture` | alert name as a token, e.g. `host-swap-exhausted` | metric alerts input: a vmalert alerting rule labelled `attention: "true"` whose state is `firing` | (M) [`metric-alert-firing`](#metric-alert-firing) | Open the alert in vmalert; the notice carries the alert's own summary per instance. An observation, not qualified evidence: inspect the host before acting. |
+| `service-endpoint-unavailable` | notice | attention | persists 60 s | `service` | declared service | metric alerts input: a verified endpoint mode reports a measured failure | (M) [`service-endpoint-unavailable`](#service-endpoint-unavailable) | Compare the alert's probe modes and timestamps to the selected site policy. |
 | `remediation-journal-critical` | page | page | persists 600 s | `service` | `remediation-consumer` | estate input: the `remediation-consumer` row's concern `remediation.journal.generations-critical` is `ABSENT` (15 or more sealed journal segments; the consumer refuses at 16); missing row, any other state or a stale document is unknown | (M) [`remediation-journal-critical`](#remediation-journal-critical) | Take sealed segments into custody, oldest first. |
 | `evaluator-input-unavailable` (v3) | notice | attention | persists 300 s | the input's (`host_posture`, `nq`, `nightshift`) | `{input label}.{fault class}` | the evaluator's own read of each configured input, and its admission of each metric-alert definition | (M) [`evaluator-input-unavailable`](#evaluator-input-unavailable) | Read `report.json`; fix the path, permission or producing timer. |
 | `docket-unsettled` | page | page | age 3600 s, then 300 s | `docket` | — | disabled: input not deployed | (C) `docket-unsettled` | — |
@@ -725,6 +726,36 @@ hold and resolve on their own.
 
 Absent `sites` (the default), each rule is one condition whatever its
 instances' sites, as above.
+
+### service-endpoint-unavailable
+
+A build with `service_endpoint_conditions_v1` can evaluate the per-service
+loopback endpoint rules rendered by the site installer. The static
+`constellation_service`, `probe` and `site` labels name each obligation. The
+service must be a stable token of at most 48 bytes, the mode `tcp`, `http` or
+`tls`, and the site the evaluator's own site. Rules require
+`constellation_value_codes: "v1"`. A duplicate service/mode definition or
+additional subject labels cause an admission fault. `ProbeExporterDown`
+remains an infrastructure condition on the generic metric-alert path.
+
+The input must carry matching effective and declared policy SHA-256 digests.
+Each service has one `service:service-endpoint-unavailable:<service>`
+condition. A healthy current mode with a firing code 1 makes the condition
+present. With no measured failure, any mode that is refused, pending,
+unavailable or indeterminate keeps it unknown. Clear requires current acquired
+evidence from every mode. A fresh code 1 that persists for 60 seconds produces
+a notice. The notice identifies the failing modes and may include a numeric
+loopback HTTP(S) URL from the bounded instance detail. Inspect the declared
+rules and their evidence before acting. This condition cannot page or authorize
+remediation.
+
+Migration may list exact predecessor aggregate metric targets in
+`[inputs.metric_alerts] retired_targets` and retired services in
+`[inputs.estate] retired_services`. Current observations take precedence.
+Retirement records that an obligation is no longer evaluated, without asserting
+the endpoint recovered. Restore the prior aggregate rules and remove these
+new configuration fields when rolling back to an evaluator that predates this
+capability.
 
 ### Unit-scoped OOM and restart evidence
 

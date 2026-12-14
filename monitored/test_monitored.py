@@ -126,6 +126,18 @@ class MonitoredTest(unittest.TestCase):
         self.assertIn('state: endpoint detector pending:', text)
         self.assertIn('endpoint detector <a href="#g-pending">pending</a>:', m.render(self.build()))
 
+        def hold_with_pending_probe(report):
+            condition = report['conditions'][0]
+            condition['observation'] = 'unknown'
+            condition['reference']['probes'][0].update(observation='unknown', pending_recovery=True)
+
+        self.edit('report.json', hold_with_pending_probe)
+        self.assertTrue(self.service()['state'].startswith('endpoint detector pending:'))
+        self.edit('report.json', lambda d: d['conditions'][0]['reference']['probes'].append(
+            {'probe': 'tcp', 'site': 'example', 'observation': 'unknown'}
+        ))
+        self.assertTrue(self.service()['state'].startswith('unknown:'))
+
     def test_inactive_endpoint_labels_alert_only_and_unknown_is_preserved(self):
         def add_endpoint(doc):
             doc['conditions'].insert(0, {

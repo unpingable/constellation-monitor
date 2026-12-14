@@ -2,7 +2,7 @@
 //! three-valued observations. Nothing here decides attention; it only says
 //! whether each rule's underlying state is present, clear or not knowable now.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -1683,6 +1683,63 @@ pub fn admit_metric_alert<'s>(name: &str, sites: &[Option<&'s str>]) -> Admissio
     admission
 }
 
+/// Static labels, never the bounded instance sample, identify a probe obligation.
+fn admit_endpoint<'a>(rule: &'a Value, site: &'a str) -> Admission<'a> {
+    let labels = &rule["labels"];
+    let service = labels["constellation_service"].as_str().unwrap_or_default();
+    let probe = labels["probe"].as_str().unwrap_or_default();
+    // Separate lifecycle/admission identity per mode, with no collision with
+    // legacy tokens. The emitted condition target remains the service itself.
+    let target = format!("endpoint:{service}:{probe}");
+    let mut admission = Admission {
+        target: target.clone(),
+        keyed: Vec::new(),
+        rejected: Vec::new(),
+    };
+    let valid = (|| -> Result<(), String> {
+        validate_token("constellation_service", service, 48)?;
+        if labels["site"].as_str() != Some(site) {
+            return Err("endpoint site does not match configured site".into());
+        }
+        if !matches!(probe, "tcp" | "http" | "tls") {
+            return Err("probe must be tcp, http or tls".into());
+        }
+        if labels[METRIC_VALUE_CODES_LABEL] != "v1" {
+            return Err("endpoint probe must declare constellation_value_codes=v1".into());
+        }
+        if let Some(labels) = labels.as_object() {
+            for key in labels.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "constellation_service"
+                        | "probe"
+                        | "site"
+                        | "attention"
+                        | "constellation_value_codes"
+                        | "family"
+                        | "severity"
+                        | "area"
+                        | "runbook"
+                ) {
+                    return Err(format!(
+                        "unsupported endpoint label {key:?}; no additional subjects allowed"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    })();
+    match valid {
+        Ok(()) => admission.keyed.push((Some(site), service.to_owned())),
+        Err(reason) => admission.rejected.push(Rejection {
+            site: Some(site),
+            target,
+            reason,
+        }),
+    }
+    admission
+}
+
 /// The `site` label of an alert instance.
 const METRIC_VALUE_CODES_LABEL: &str = "constellation_value_codes";
 
@@ -1996,7 +2053,14 @@ fn metric_alerts(context: &Context<'_>, input: &MetricAlertsInput, read: &mut In
         .iter()
         .map(|rule| {
             let name = rule.get("name").and_then(Value::as_str).unwrap_or_default();
-            (name, admit_metric_alert(name, &sites))
+            (
+                name,
+                if rule["labels"].get("constellation_service").is_some() {
+                    admit_endpoint(rule, &context.config.site)
+                } else {
+                    admit_metric_alert(name, &sites)
+                },
+            )
         })
         .collect();
     let mut sharing: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -2008,6 +2072,8 @@ fn metric_alerts(context: &Context<'_>, input: &MetricAlertsInput, read: &mut In
                 .push(name);
         }
     }
+    let mut endpoints: BTreeMap<String, Vec<(Observation, Value, String)>> = BTreeMap::new();
+    let mut acquired_endpoint_rows = BTreeSet::new();
     let mut observations = Vec::new();
     let declared_current = effective.is_some_and(|digest| {
         declared == Some(digest)
@@ -2018,8 +2084,9 @@ fn metric_alerts(context: &Context<'_>, input: &MetricAlertsInput, read: &mut In
                         .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
             })
     });
-    for (rule, (name, admission)) in opted.iter().zip(&admissions) {
+    for (row, (rule, (name, admission))) in opted.iter().zip(&admissions).enumerate() {
         let name = *name;
+        let endpoint_service = rule["labels"]["constellation_service"].as_str();
         for rejection in &admission.rejected {
             report.reject(name, rejection.site, &rejection.target, &rejection.reason);
         }
@@ -2197,6 +2264,39 @@ fn metric_alerts(context: &Context<'_>, input: &MetricAlertsInput, read: &mut In
                 }
                 _ => None,
             };
+            let endpoint_problem = endpoint_service.and_then(|_| {
+                if !declared_current {
+                    return Some("endpoint probe needs a matching declared policy digest");
+                }
+                if generated_at
+                    .is_some_and(|at| at.saturating_sub(context.now) > INPUT_FUTURE_SKEW_SECONDS)
+                {
+                    return Some("endpoint probe publication is in the future");
+                }
+                let foreign = rule["value_code_counts"]
+                    .as_array()
+                    .is_some_and(|counts| counts.iter().any(|row| row["site"].as_str() != site));
+                if foreign
+                    || instances
+                        .iter()
+                        .any(|instance| instance_site(instance) != site)
+                {
+                    return Some("endpoint probe observation is outside its declared site");
+                }
+                if state == "inactive"
+                    && rule["last_series_fetched"].as_u64().is_none_or(|n| n == 0)
+                {
+                    return Some("endpoint probe has no confirmed series coverage");
+                }
+                None
+            });
+            if let Some(problem) = endpoint_problem {
+                report.fault(
+                    "indeterminate",
+                    InputStatus::NotCurrent,
+                    &format!("alert {name}: {problem}"),
+                );
+            }
             if let Some(problem) = value_problem {
                 report.fault(
                     "indeterminate",
@@ -2262,11 +2362,16 @@ fn metric_alerts(context: &Context<'_>, input: &MetricAlertsInput, read: &mut In
             });
             let unit_window_missing =
                 scope.is_some() && state == "inactive" && quiet_window.is_none();
-            let observation = if unknown || scope_problem.is_some() {
+            let observation = if unknown || scope_problem.is_some() || endpoint_problem.is_some() {
                 Observation::Unknown
             } else if present {
                 Observation::Present
-            } else if value_problem.is_some() || no_data || drift.is_some() || unit_window_missing {
+            } else if value_problem.is_some()
+                || no_data
+                || drift.is_some()
+                || unit_window_missing
+                || (endpoint_service.is_some() && pending_recovery)
+            {
                 Observation::Unknown
             } else {
                 Observation::Clear
@@ -2349,6 +2454,9 @@ fn metric_alerts(context: &Context<'_>, input: &MetricAlertsInput, read: &mut In
                 reference["instances_other_sites"] = json!(other_sites.len());
             }
             let mut note = match observation {
+                Observation::Unknown if endpoint_problem.is_some() => {
+                    format!("{name} unknown: {}", endpoint_problem.unwrap_or_default())
+                }
                 Observation::Unknown if !unknown && value_problem.is_some() => {
                     format!("{name} unknown: {}", value_problem.unwrap_or_default())
                 }
@@ -2383,7 +2491,35 @@ fn metric_alerts(context: &Context<'_>, input: &MetricAlertsInput, read: &mut In
                     truncate(&names.join(", "), 80)
                 ));
             }
-            observations.push((name, site, component, target, observation, reference, note));
+            if let Some(service) = endpoint_service {
+                acquired_endpoint_rows.insert(row);
+                reference["probe"] = rule["labels"]["probe"].clone();
+                reference["observation"] = json!(observation);
+                if state == "pending"
+                    && !unknown
+                    && !no_data
+                    && endpoint_problem.is_none()
+                    && value_problem.is_none()
+                {
+                    reference["pending_recovery"] = json!(true);
+                }
+                let mode = rule["labels"]["probe"].as_str().unwrap_or_default();
+                endpoints.entry(service.to_owned()).or_default().push((
+                    observation,
+                    reference,
+                    format!(
+                        "{}: {note}",
+                        match (mode, observation) {
+                            ("http", Observation::Present) => "HTTP probe failed",
+                            ("tcp", Observation::Present) => "TCP listener connect failed",
+                            ("tls", Observation::Present) => "TLS handshake failed",
+                            _ => mode,
+                        }
+                    ),
+                ));
+            } else {
+                observations.push((name, site, component, target, observation, reference, note));
+            }
         }
     }
     // Event prefixes omit the component. A host alert and a service alert
@@ -2391,6 +2527,55 @@ fn metric_alerts(context: &Context<'_>, input: &MetricAlertsInput, read: &mut In
     let mut target_counts = BTreeMap::new();
     for (_, _, _, target, ..) in &observations {
         *target_counts.entry(target.clone()).or_insert(0) += 1;
+    }
+    // A refused sibling cannot attest recovery through a remaining clear mode.
+    // With no admitted modes, omit the condition and let existing unreported
+    // semantics hold any prior incident open.
+    let mut refused_services = BTreeSet::new();
+    for (row, rule) in opted.iter().enumerate() {
+        if let Some(service) = rule["labels"]["constellation_service"].as_str()
+            && let Some(parts) = endpoints.get_mut(service)
+            && !acquired_endpoint_rows.contains(&row)
+            && refused_services.insert(service)
+        {
+            parts.push((
+                Observation::Unknown,
+                json!({"observation": "unknown", "reason": "a probe definition was refused; see the input report"}),
+                "probe definition refused".into(),
+            ));
+        }
+    }
+    for (service, parts) in endpoints {
+        let observation = if parts.iter().any(|(o, _, _)| *o == Observation::Present) {
+            Observation::Present
+        } else if parts.iter().any(|(o, _, _)| *o == Observation::Unknown) {
+            Observation::Unknown
+        } else {
+            Observation::Clear
+        };
+        let note = format!(
+            "service {service} endpoint: {}",
+            parts
+                .iter()
+                .filter(
+                    |(o, _, _)| observation != Observation::Present || *o == Observation::Present
+                )
+                .map(|(_, _, n)| n.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+        let reference = json!({"service": service, "probes": parts.iter().map(|(_, r, _)| r).collect::<Vec<_>>()});
+        push(
+            context,
+            read,
+            "service-endpoint-unavailable",
+            "service",
+            Some(&service),
+            &input.label,
+            observation,
+            &reference,
+            note,
+        );
     }
     for (name, site, component, target, observation, reference, note) in observations {
         if target_counts[&target] > 1 {
