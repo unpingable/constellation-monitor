@@ -42,3 +42,12 @@ inputs and assembles the `.deb` offline, and writes a build record. Build
 release packages from a commit on this repository's `dev/operator-beta`. The
 binaries embed the Cargo home path, so packages built outside this recipe
 reproduce its stamps but not its bytes.
+
+The qualification recipe runs a positive build identity check with all eight
+release declarations supplied. It builds the negative control with those eight
+inputs unset in a fresh `unstamped-target` directory. That control requires
+each field to equal the probe's documented `unavailable` value. The recipe
+records only executed controls and emits a corpus for package enrollment only
+after both exact tests pass. The unstamped target only supplies test evidence.
+The packaged executables and build-identity sidecar still come from the stamped
+release build.

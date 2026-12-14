@@ -2594,6 +2594,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a separate build with the host-posture identity inputs unset"]
     fn build_probe_never_invents_an_unset_identity() {
         let encoded =
             serde_json::to_value(build_information()).expect("serialize build information");
@@ -2607,7 +2608,29 @@ mod tests {
             "enabled_features_json",
             "cargo_lock_digest",
         ] {
-            assert!(encoded[field].is_string());
+            assert_eq!(encoded[field], "unavailable", "unstamped {field}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the release builder's complete host-posture identity"]
+    fn build_probe_preserves_supplied_identity() {
+        let encoded =
+            serde_json::to_value(build_information()).expect("serialize build information");
+        for (field, input) in [
+            ("source_repository", "SOURCE_REPOSITORY"),
+            ("source_commit", "SOURCE_COMMIT"),
+            ("source_tree_digest", "SOURCE_TREE_DIGEST"),
+            ("toolchain_identity", "TOOLCHAIN_IDENTITY"),
+            ("target_triple", "TARGET_TRIPLE"),
+            ("build_profile", "BUILD_PROFILE"),
+            ("enabled_features_json", "ENABLED_FEATURES_JSON"),
+            ("cargo_lock_digest", "CARGO_LOCK_DIGEST"),
+        ] {
+            let name = format!("CONSTELLATION_HOST_POSTURE_{input}");
+            let expected = std::env::var(&name).unwrap_or_else(|_| panic!("missing {name}"));
+            assert!(!expected.is_empty() && expected != "unavailable", "{name}");
+            assert_eq!(encoded[field], expected, "stamped {field}");
         }
     }
 }

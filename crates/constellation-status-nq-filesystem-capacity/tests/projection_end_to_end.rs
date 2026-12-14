@@ -380,6 +380,126 @@ fn repeated_live_queries_get_new_anchors_but_do_not_extend_the_source_deadline()
 }
 
 #[test]
+fn repeated_capacity_exchanges_expire_at_the_shorter_source_window() {
+    let harness = harness("short-source-window", SyntheticOutcome::ExplicitlyAbsent);
+    let mut coproducer = harness.coproducer();
+    let verified = harness.verified(&mut coproducer);
+    let snapshot = harness.reactor.snapshot();
+    let certificate = snapshot
+        .certificates
+        .iter()
+        .find(|certificate| certificate.consumer == harness.profile.consumer())
+        .expect("capacity certificate");
+    let deadline = certificate
+        .earliest_support_expiry_monotonic_ms
+        .expect("capacity certificate deadline");
+    let generation = certificate
+        .qualified_generation
+        .as_ref()
+        .expect("generation");
+    let policy = condition_policy(harness.selector(), true);
+    let fact = fact_for(&verified, &policy, CONDITION_KEY).expect("capacity fact");
+    // Keep the actual capacity certificate and choose receiver-side measurement
+    // times near its deadline. No sleeps or receiver clock adjustments.
+    const REMAINING_WINDOWS: [u64; 3] = [20_000, 5_000, 0];
+    let mut previous_digest = None;
+    for remaining in REMAINING_WINDOWS {
+        assert!(remaining < ROW_FRAME_VALIDITY_MS);
+        let measured_at = deadline.checked_sub(remaining).expect("source clock");
+        assert!(measured_at >= certificate.evaluated_at_monotonic_ms);
+        let request = LivePresentSupportRequestV1 {
+            schema: LIVE_PRESENT_SUPPORT_REQUEST_SCHEMA_V1.to_owned(),
+            request_nonce: LivePresentSupportNonce::new(format!("nonce:short-window:{remaining}")),
+            consumer: certificate.consumer.clone(),
+            subject_scope: certificate.subject_scope.clone(),
+            reliance_context: certificate.context.clone(),
+            reliance_context_digest: certificate.context.identity_digest(),
+            support_certificate_id: certificate.certificate_id.clone(),
+            evidence_window_id: certificate.evidence_window_id.clone(),
+            qualified_generation_digest: generation.identity_digest(),
+            receiver: snapshot.monotonic_epoch.receiver.clone(),
+            receiver_incarnation: snapshot.monotonic_epoch.receiver_incarnation.clone(),
+            receiver_epoch_id: snapshot.monotonic_epoch.epoch_id.clone(),
+            receiver_clock_id: snapshot.monotonic_epoch.clock_id.clone(),
+        };
+        let anchor = LiveQueryAnchorV1::begin(&request).expect("query anchor");
+        let (disposition, lifetime) = if remaining == 0 {
+            (LivePresentSupportDispositionV1::Expired, None)
+        } else {
+            (
+                LivePresentSupportDispositionV1::SupportedCurrent,
+                Some(remaining),
+            )
+        };
+        let response = LivePresentSupportResponseV1::new(
+            request.clone(),
+            request.receiver.clone(),
+            request.receiver_incarnation.clone(),
+            request.receiver_epoch_id.clone(),
+            request.receiver_clock_id.clone(),
+            "std::time::Instant/process-local".to_owned(),
+            measured_at,
+            disposition,
+            lifetime,
+        );
+        let admitted = anchor.admit(
+            &request,
+            &response,
+            certificate,
+            verified.evidence_ref(),
+            ROW_FRAME_VALIDITY_MS,
+        );
+        if remaining == 0 {
+            assert_eq!(
+                admitted.expect_err("expired source must be refused").code,
+                "no_present_support"
+            );
+            let artifact = project(
+                &policy,
+                std::slice::from_ref(&fact),
+                &[],
+                &[],
+                ProjectionMomentV1::now(NOW),
+            )
+            .expect("unavailable projection");
+            assert_eq!(artifact.aggregate_state, ProjectedStateV1::Unknown);
+        } else {
+            let support = admitted.expect("positive source support");
+            let now = std::time::Instant::now();
+            assert_eq!(
+                support.certificate_id(),
+                certificate.certificate_id.as_str()
+            );
+            assert_ne!(previous_digest.as_deref(), Some(support.response_digest()));
+            previous_digest = Some(support.response_digest().to_owned());
+            let local = support
+                .usable_remaining_ms_at(now)
+                .expect("positive local interval");
+            assert!(
+                local <= remaining,
+                "local window {local} ms exceeds source remainder {remaining} ms"
+            );
+            assert_eq!(
+                support.usable_remaining_ms_at(now + Duration::from_millis(remaining)),
+                None
+            );
+        }
+    }
+    let after = harness.reactor.snapshot();
+    let retained = after
+        .certificates
+        .iter()
+        .find(|value| value.consumer == certificate.consumer)
+        .expect("retained capacity certificate");
+    assert_eq!(retained.certificate_id, certificate.certificate_id);
+    assert_eq!(
+        retained.earliest_support_expiry_monotonic_ms,
+        Some(deadline)
+    );
+    harness.finish();
+}
+
+#[test]
 fn dependency_edges_cannot_carry_state_into_or_out_of_the_condition() {
     let harness = harness("dependency", SyntheticOutcome::ExplicitlyAbsent);
     let mut coproducer = harness.coproducer();
