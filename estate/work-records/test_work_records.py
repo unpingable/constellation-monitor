@@ -89,3 +89,13 @@ def test_receipt_without_observation_and_single_storage_sample():
     result = monitor.capacity({'min_free_gib': 60, 'max_used_percent': 95}, json.dumps(sample), NOW, NOW, True)
     assert result['state'] == 'LOW'
     assert result['days_to_full'] is None
+
+
+def test_rule_group_has_explicit_interval_and_future_samples_cannot_clear():
+    report = {'project': 'demo', 'concerns': [{'id': 'test'}]}
+    settings = {'metrics': {'site': 'example', 'job': 'node', 'instance': 'example:9100',
+                            'runbook': 'https://example.invalid/work#records'},
+                'concerns': {'test': {'sources': {'consumption': {}}}}}
+    group, = monitor.rules(report, settings)['groups']
+    assert group['interval'] == '30s'
+    assert all(' >= 0)' in rule['expr'] for rule in group['rules'])

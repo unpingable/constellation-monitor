@@ -583,8 +583,10 @@ def rules(document, configuration):
     site, job, instance = (settings[key] for key in ("site", "job", "instance"))
     project = document["project"]
     age = settings.get("stale_seconds", 180)
-    if not all(TOKEN.fullmatch(value) for value in (site, job, instance, project)) or type(age) is not int or age <= 0:
-        raise ValueError("invalid metrics selector or freshness limit")
+    interval = settings.get("interval_seconds", 30)
+    if (not all(TOKEN.fullmatch(value) for value in (site, job, instance, project))
+            or type(age) is not int or age <= 0 or type(interval) is not int or not 1 <= interval <= 3600):
+        raise ValueError("invalid metrics selector, freshness limit or rule interval")
     entries = []
     for item in document["concerns"]:
         concern = item["id"]
@@ -596,7 +598,8 @@ def rules(document, configuration):
                 continue
             name = finding.lower()
             state = f'constellation_work_record_state{{{select},finding="{name}"}}'
-            timely = f"(time() - {timestamp} < {age})"
+            elapsed = f"time() - {timestamp}"
+            timely = f"(({elapsed} >= 0) and ({elapsed} < {age}))"
             fallback = 1 if finding == "OBSERVATION_STALE" else 3
             # Drop scrape labels before applying stable rule labels. The fallback also
             # covers a producer or exporter that has never emitted a sample.
@@ -611,7 +614,7 @@ def rules(document, configuration):
             }, "annotations": {"summary": f"{project}/{concern} {name.replace('_', ' ')}"}})
     if len({item["alert"] for item in entries}) != len(entries):
         raise ValueError("work record rule names collide after normalizing identifiers")
-    return {"groups": [{"name": f"work-records-{project}", "rules": entries}]}
+    return {"groups": [{"name": f"work-records-{project}", "interval": f"{interval}s", "rules": entries}]}
 
 
 def publish(path, content):
