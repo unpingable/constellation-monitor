@@ -1,4 +1,4 @@
-# HTTP service journeys
+# HTTP and browser service journeys
 
 A service journey checks the HTTP contract from a named client vantage. Its
 one-shot runner writes a node_exporter textfile, so the site's existing
@@ -105,6 +105,81 @@ request is made in that attempt. A rejection by the server reports
 token. Rotation at the same file path preserves the journey's history.
 `--check-config` validates the declaration without opening the credential.
 
+## Check a sign-in and a protected browser action
+
+Use `"authentication": "browser"` for an application with an HTTPS,
+same-origin HTML sign-in form. The form needs a named username input of
+type text or email and a password input. The submit control must send the
+form with POST to the same origin. Use a dedicated read-only application
+account. A browser click invokes the application's own behavior, so select
+an action the account and service owner permit on every scheduled run.
+
+In place of `max_body_bytes`, add a `browser` table describing the form
+and its result markers. This example shows the authentication and step
+portion of a declaration.
+
+```json
+{
+  "authentication": "browser",
+  "browser": {
+    "login_path": "/sign-in",
+    "username_id": "user",
+    "password_id": "password",
+    "submit_id": "submit",
+    "ready_id": "workspace",
+    "rejected_id": "login-rejected",
+    "expired_id": "session-expired"
+  },
+  "steps": [
+    {"id": "open_account", "path": "/account", "visible_id": "account"},
+    {"id": "read_account", "click_id": "read", "visible_id": "read-result"}
+  ]
+}
+```
+
+Set each step to one explicit navigation or click and a visible element ID
+that demonstrates its result. For a click, the success element must become
+visible after the action. The runner publishes a separate `login` step and
+stops application steps at the first failure. It reports sign-in rejection
+or expired session as `authentication_failure` and preserves the last
+successful attempt until the next real success. The browser itself processes
+page resources within the declared deadline and service memory limit.
+
+Provision `$HOME/.config/constellation/journey-credentials/$identity.browser.json`
+with an approved private JSON file containing only `username` and `password`
+strings. Follow the private-file and atomic rotation procedure above,
+using the `.browser.json` suffix in place of `.bearer`. The same owner,
+mode and 4096-byte file limit apply. The unit automatically uses the suffix
+for the chosen authentication mode. A manual run may use `--credential-file`.
+Missing or inadmissible credentials report `credential_unavailable` before
+starting the browser.
+
+The optional browser runtime uses installed Node.js, Playwright and a
+sandbox-capable Chromium. The locally tested combination is Node 24,
+Playwright 1.63.0 and Chromium 153. Install the reviewed Playwright package
+in an operator-owned location. Use a per-instance service drop-in to give
+Chromium enough memory and tell the runner where to find its approved
+dependencies. After copying the units below, run
+`systemctl --user edit "constellation-journey@$identity.service"` and enter
+this after replacing the Node and Chromium paths with the installed paths.
+
+```ini
+[Service]
+MemoryMax=768M
+Environment=NODE_PATH=%h/.local/share/constellation/journey-browser/node_modules
+Environment=CONSTELLATION_JOURNEY_NODE=/usr/bin/node
+Environment=CONSTELLATION_JOURNEY_CHROMIUM=/absolute/path/to/chromium
+```
+
+Each attempt starts an isolated browser profile and uses Chromium's normal
+TLS verification. Its certificate trust must work from a fresh profile.
+Browser HTTP traffic is restricted to the declared HTTPS
+authority, including on redirects. The runner closes the browser and removes
+its temporary profile after each normal attempt. It records no page content,
+cookies, screenshots or traces. Third-party sign-in, MFA, multiple origins
+and persistence across timer occurrences are outside this browser contract.
+[Playwright browser contexts](https://playwright.dev/docs/api/class-browser)
+
 ## Run with the existing textfile scraper
 
 The user timer uses the existing five-minute cadence, with persistent catch-up
@@ -116,7 +191,7 @@ textfile directory on the selected vantage.
 
 Run these commands from the verified site release root or the approved
 Monitor source checkout. Prepare a config in `config` and set `identity` to
-its stable journey token. For a bearer journey, provision the private file
+its stable journey token. For an authenticated journey, provision the private file
 with the preceding procedure before starting it. Verify that the scraper on
 this vantage already reads `$HOME/.local/state/constellation/textfile`.
 
@@ -128,12 +203,17 @@ if [ -d tool/journeys ]; then
   source_dir=tool/journeys
 fi
 install -d "$HOME/.local/lib/constellation" "$HOME/.config/constellation/journeys" "$HOME/.config/systemd/user"
-install -m 0644 "$source_dir/constellation-journey.py" "$HOME/.local/lib/constellation/"
+install -m 0644 "$source_dir"/{constellation-journey.py,constellation-browser.mjs} "$HOME/.local/lib/constellation/"
 install -m 0644 "$source_dir"/constellation-journey@.{service,timer} "$HOME/.config/systemd/user/"
 install -m 0644 "$config" "$HOME/.config/constellation/journeys/$identity.json"
 python3 -I "$HOME/.local/lib/constellation/constellation-journey.py" --instance "$identity" \
   --config "$HOME/.config/constellation/journeys/$identity.json" --check-config
 systemctl --user daemon-reload
+```
+
+For a browser journey, add its runtime drop-in before starting the instance.
+
+```sh
 systemctl --user start "constellation-journey@$identity.service"
 systemctl --user enable --now "constellation-journey@$identity.timer"
 systemctl --user list-timers "constellation-journey@$identity.timer"
@@ -210,6 +290,11 @@ python3 -m pytest -q estate
 The HTTP fixtures bind loopback and skip when the environment denies sockets.
 The authenticated fixtures use `openssl` to generate a temporary loopback
 certificate and verify it with the runner's normal TLS checks.
+To exercise the browser fixture, make the installed Playwright package
+available through `NODE_PATH` and set `SITE_TEST_JOURNEY_CHROMIUM` to the
+approved Chromium executable. The fixture first confirms an untrusted
+certificate fails, then pins the generated loopback certificate key in its
+own test executable for the remaining checks.
 To test the real Workbench handler, set `WORKBENCH_SOURCE` to a reviewed
 Workbench checkout with Explore, including the retained incident fixture.
 The cross-component test exercises the workspace, query and incident pivot,

@@ -17,6 +17,7 @@ import re
 import signal
 import ssl
 import stat
+import subprocess
 import sys
 from tempfile import NamedTemporaryFile
 import time
@@ -31,6 +32,16 @@ MAX_CONFIG = 16 << 10
 MAX_CREDENTIAL = 4096
 MAX_STEPS = 8
 BEARER_TOKEN = re.compile(rb"[A-Za-z0-9._~+/-]+=*")
+BROWSER_CODES = {
+    "browser_verified": "success",
+    "browser_login_rejected": "authentication_failure",
+    "browser_session_expired": "authentication_failure",
+    "browser_form_contract": "feature_failure",
+    "browser_navigation_failed": "transport_failure",
+    "browser_deadline_elapsed": "timeout",
+    "browser_unavailable": "runner_failure",
+    "browser_sequence_stopped": "skipped",
+}
 OUTCOMES = ("success", "feature_failure", "timeout", "transport_failure",
             "authentication_failure", "runner_failure", "skipped")
 DATA_STATES = ("current", "stale", "unknown", "unavailable", "unconfigured", "not_checked")
@@ -50,9 +61,15 @@ class Definition:
     deadline: float
     max_body_bytes: int
     held: bool
-    bearer: bool
+    authentication: str | None
     steps: list[dict]
     digest: str
+    browser: dict | None
+
+    @property
+    def step_ids(self):
+        steps = tuple(step["id"] for step in self.steps)
+        return ("login", *steps) if self.browser is not None else steps
 
 
 @dataclass(frozen=True)
@@ -138,14 +155,31 @@ def validate_step(value):
             raise ValueError("invalid HTML id assertions")
 
 
+def validate_browser(value, steps):
+    elements = ("username_id", "password_id", "submit_id", "ready_id", "rejected_id", "expired_id")
+    fields = ("login_path", *elements)
+    closed_object(value, fields, fields)
+    if (not is_path(value["login_path"]) or not all(is_token(value[key]) for key in elements)
+            or len({value[key] for key in elements}) != len(elements)):
+        raise ValueError("invalid browser login contract")
+    for step in steps:
+        closed_object(step, ("id", "path", "click_id", "visible_id"), ("id", "visible_id"))
+        if (not is_token(step["id"]) or step["id"] in ("login", "overall") or not is_token(step["visible_id"])
+                or step["visible_id"] in {value["rejected_id"], value["expired_id"], value["password_id"]}
+                or ("path" in step) == ("click_id" in step)
+                or ("path" in step and not is_path(step["path"]))
+                or ("click_id" in step and not is_token(step["click_id"]))):
+            raise ValueError("invalid browser step contract")
+
+
 def definition(path, instance):
     with path.open("rb") as stream:
         raw = stream.read(MAX_CONFIG + 1)
     if len(raw) > MAX_CONFIG:
         raise ValueError("configuration exceeds byte budget")
     value = read_json(raw)
-    fields = ("schema", "journey", "service", "vantage", "origin", "deadline_seconds", "max_body_bytes", "steps")
-    closed_object(value, (*fields, "held", "authentication"), fields)
+    fields = ("schema", "journey", "service", "vantage", "origin", "deadline_seconds", "steps")
+    closed_object(value, (*fields, "held", "authentication", "max_body_bytes", "browser"), fields)
     if value["schema"] != "constellation.journey/v1" or value["journey"] != instance:
         raise ValueError("unexpected journey schema or identity")
     if not all(is_token(value[key]) for key in ("journey", "service", "vantage")):
@@ -156,25 +190,32 @@ def definition(path, instance):
     origin = urlsplit(host)
     if not origin.hostname or origin.port == 0:
         raise ValueError("invalid journey origin hostname or port")
-    bearer = "authentication" in value
-    if bearer and (value["authentication"] != "bearer" or origin.scheme != "https"):
-        raise ValueError("bearer authentication requires an HTTPS origin")
-    deadline, cap, held = value["deadline_seconds"], value["max_body_bytes"], value.get("held", False)
+    authentication = value.get("authentication")
+    if "authentication" in value and (authentication not in ("bearer", "browser") or origin.scheme != "https"):
+        raise ValueError("authentication requires an HTTPS origin")
+    browser = authentication == "browser"
+    if browser != ("browser" in value) or browser == ("max_body_bytes" in value):
+        raise ValueError("invalid browser or HTTP acquisition settings")
+    deadline, cap, held = value["deadline_seconds"], value.get("max_body_bytes", MAX_BYTES), value.get("held", False)
     if not between(deadline, 0.1, 30) or type(cap) is not int or not 1 <= cap <= MAX_BYTES or type(held) is not bool:
         raise ValueError("invalid request budget or hold setting")
     steps = value["steps"]
     if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_STEPS:
         raise ValueError("invalid journey step count")
-    for step in steps:
-        validate_step(step)
+    if browser:
+        validate_browser(value["browser"], steps)
+    else:
+        for step in steps:
+            validate_step(step)
     if len({step["id"] for step in steps}) != len(steps):
         raise ValueError("duplicate journey step identity")
     # Compare exact settings and ignore whitespace or object field reordering.
     digest = hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
-    return Definition(instance, value["service"], value["vantage"], origin, deadline, cap, held, bearer, steps, digest)
+    return Definition(instance, value["service"], value["vantage"], origin, deadline, cap, held, authentication,
+                      steps, digest, value.get("browser"))
 
 
-def read_bearer(path):
+def read_credential(path, authentication):
     if path is None:
         raise ValueError("credential file is required")
     # Check the opened file. A symlink or FIFO must not redirect or block
@@ -185,10 +226,21 @@ def read_bearer(path):
                 or stat.S_IMODE(metadata.st_mode) not in (0o400, 0o600)):
             raise ValueError("credential file ownership or mode")
         raw = stream.read(MAX_CREDENTIAL + 1)
-    token = raw.removesuffix(b"\n")
-    if len(raw) > MAX_CREDENTIAL or not BEARER_TOKEN.fullmatch(token):
+    if len(raw) > MAX_CREDENTIAL:
         raise ValueError("credential file format")
-    return b"Bearer " + token
+    if authentication == "bearer":
+        token = raw.removesuffix(b"\n")
+        if not BEARER_TOKEN.fullmatch(token):
+            raise ValueError("credential file format")
+        return b"Bearer " + token
+    credential = read_json(raw)
+    fields = ("username", "password")
+    closed_object(credential, fields, fields)
+    for value in credential.values():
+        if (not isinstance(value, str) or not 1 <= len(value) <= 1024
+                or any(ord(char) < 32 or 0xD800 <= ord(char) <= 0xDFFF for char in value)):
+            raise ValueError("credential file format")
+    return credential
 
 
 def pointer(document, target):
@@ -328,23 +380,77 @@ def request(spec, step, timeout, authorization):
         raise SemanticFailure("invalid_response_structure") from error
 
 
+def browser_attempt(spec, credential, started):
+    spent = time.monotonic() - started
+    payload = json.dumps({
+        "origin": spec.origin.geturl(), "browser": spec.browser, "steps": spec.steps,
+        "credential": credential, "budget_ms": max(0, int((spec.deadline - spent) * 1000)),
+    })
+    helper = Path(__file__).with_name("constellation-browser.mjs")
+    env = os.environ.copy()
+    for key in ("DEBUG", "PWDEBUG", "NODE_OPTIONS", "NODE_DEBUG", "NODE_DEBUG_NATIVE", "SSLKEYLOGFILE"):
+        env.pop(key, None)
+    node = env.get("CONSTELLATION_JOURNEY_NODE", "node")
+    records = []
+    failure = "browser_unavailable"
+    try:
+        with subprocess.Popen([node, str(helper)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True, encoding="utf-8", env=env) as process:
+            try:
+                output, _ = process.communicate(payload, timeout=max(0, spec.deadline - spent) + 1)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                try:
+                    process.communicate(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+                failure = "browser_deadline_elapsed"
+            else:
+                candidate = read_json(output) if process.returncode == 0 and len(output) <= 4096 else []
+                if (isinstance(candidate, list) and 1 <= len(candidate) <= len(spec.step_ids)
+                        and all(isinstance(row, list) and len(row) == 2 and row[0] in BROWSER_CODES
+                                and between(row[1], 0, spec.deadline + 1) for row in candidate)):
+                    records = candidate
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+        pass
+    if not records:
+        records = [[failure, 0]]
+    results = {name: Result(BROWSER_CODES[code], duration, detail=code)
+               for name, (code, duration) in zip(spec.step_ids, records)}
+    for name in spec.step_ids[len(records):]:
+        results[name] = Result("skipped", detail="browser_sequence_stopped")
+    return results
+
+
+def overall_result(results, started):
+    failed = next(((step, item.outcome) for step, item in results.items() if item.outcome != "success"), None)
+    outcome, detail = (failed[1], failed[0]) if failed else ("success", "all_steps_verified")
+    if outcome == "skipped":
+        outcome = "timeout"
+    results["overall"] = Result(outcome, time.monotonic() - started, detail=detail)
+    return results
+
+
 def attempt(spec, credential_file=None):
     started = time.monotonic()
     results = {}
     if spec.held:
-        return {step: Result("skipped", detail="declared_hold") for step in ("overall", *(s["id"] for s in spec.steps))}
-    authorization = None
-    if spec.bearer:
+        return {step: Result("skipped", detail="declared_hold") for step in ("overall", *spec.step_ids)}
+    credential = None
+    if spec.authentication is not None:
         signal.setitimer(signal.ITIMER_REAL, spec.deadline)
         try:
-            authorization = read_bearer(credential_file)
-        except (OSError, ValueError):
-            results = {step["id"]: Result("skipped", detail="credential_unavailable") for step in spec.steps}
+            credential = read_credential(credential_file, spec.authentication)
+        except (OSError, ValueError, RecursionError):
+            results = {name: Result("skipped", detail="credential_unavailable") for name in spec.step_ids}
             results["overall"] = Result("authentication_failure", time.monotonic() - started,
                                         detail="credential_unavailable")
             return results
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
+    if spec.browser is not None:
+        return overall_result(browser_attempt(spec, credential, started), started)
     for step in spec.steps:
         began = time.monotonic()
         remaining = spec.deadline - (began - started)
@@ -353,7 +459,7 @@ def attempt(spec, credential_file=None):
             continue
         state, age = "not_checked", None
         try:
-            outcome, state, age, detail = request(spec, step, remaining, authorization)
+            outcome, state, age, detail = request(spec, step, remaining, credential)
         except SemanticFailure as error:
             outcome, detail = "feature_failure", str(error)
         except TimeoutError:
@@ -365,12 +471,7 @@ def attempt(spec, credential_file=None):
         except Exception:
             outcome, detail = "runner_failure", "unexpected_runner_error"
         results[step["id"]] = Result(outcome, time.monotonic() - began, state, age, detail)
-    failed = next(((step, item.outcome) for step, item in results.items() if item.outcome != "success"), None)
-    outcome, detail = (failed[1], failed[0]) if failed else ("success", "all_steps_verified")
-    if outcome == "skipped":
-        outcome = "timeout"
-    results["overall"] = Result(outcome, time.monotonic() - started, detail=detail)
-    return results
+    return overall_result(results, started)
 
 
 def history(path, spec, now):
@@ -382,7 +483,7 @@ def history(path, spec, now):
         saved = read_json(first.removeprefix(HEADER))
         if saved["digest"] != spec.digest:
             return {}
-        steps = {"overall", *(step["id"] for step in spec.steps)}
+        steps = {"overall", *spec.step_ids}
         if (not between(saved["first_attempt"], 1, saved["last_attempt"])
                 or not between(saved["last_attempt"], 1, now)
                 or type(saved["failures"]) is not int or not 0 <= saved["failures"] <= 2**53 - 1
@@ -437,7 +538,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--instance", required=True, help="stable identity matching the declaration")
     parser.add_argument("--config", required=True, type=Path)
-    parser.add_argument("--credential-file", type=Path, help="owner-only bearer token file for authenticated journeys")
+    credentials = parser.add_mutually_exclusive_group()
+    credentials.add_argument("--credential-file", type=Path, help="owner-only file for an authenticated journey")
+    credentials.add_argument("--credential-directory", type=Path, help="resolve INSTANCE.bearer or INSTANCE.browser.json")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--textfile", type=Path, help="existing node_exporter directory and journey-INSTANCE.prom filename")
     mode.add_argument("--check-config", action="store_true", help="validate without contacting the service")
@@ -454,12 +557,16 @@ def main(argv=None):
         print("journey: runner_failure (unexpected_textfile_name)", file=sys.stderr)
         return 2
     signal.signal(signal.SIGALRM, request_timeout)
+    credential_file = args.credential_file
+    if args.credential_directory is not None and spec.authentication is not None:
+        suffix = "browser.json" if spec.browser is not None else "bearer"
+        credential_file = args.credential_directory / f"{spec.identity}.{suffix}"
     try:
         # Hold the lock across observation and replacement so an earlier attempt
         # cannot race with a later attempt and overwrite its history.
         with args.textfile.with_suffix(".lock").open("a", encoding="utf-8") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            results = attempt(spec, args.credential_file)
+            results = attempt(spec, credential_file)
             publish(args.textfile, spec, results, time.time())
     except BlockingIOError:
         print("journey: runner_failure (another_attempt_running)", file=sys.stderr)
