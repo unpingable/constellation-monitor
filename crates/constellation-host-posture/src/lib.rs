@@ -2626,4 +2626,21 @@ mod tests {
             assert_eq!(encoded[field], expected, "stamped {field}");
         }
     }
+
+    #[test]
+    #[ignore = "requires the freshly executed package qualification receipt"]
+    fn packaged_qualification_evidence_decodes_for_enrollment() {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("HOST_POSTURE_QUALIFICATION_INPUT_DIR")
+                .expect("qualification input directory"),
+        );
+        QualificationCorpusArtifactV1::decode_canonical(
+            &std::fs::read(root.join("hostile-corpus.json")).expect("qualification corpus"),
+        )
+        .expect("enrollment corpus");
+        QualificationResultsArtifactV1::decode_canonical(
+            &std::fs::read(root.join("results.json")).expect("qualification results"),
+        )
+        .expect("enrollment command results");
+    }
 }

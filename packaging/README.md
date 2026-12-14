@@ -50,4 +50,6 @@ each field to equal the probe's documented `unavailable` value. The recipe
 records only executed controls and emits a corpus for package enrollment only
 after both exact tests pass. The unstamped target only supplies test evidence.
 The packaged executables and build-identity sidecar still come from the stamped
-release build.
+release build. Before packaging, the recipe requires the same enrollment
+decoders as `prepare-qualification` to accept the frozen corpus and results.
+The decoder check is retained beside the measured command records.

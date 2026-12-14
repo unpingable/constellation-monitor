@@ -42,12 +42,12 @@ unstamped=$OUT/unstamped-target
 mkdir "$unstamped"
 trap 'rm -rf -- "$unstamped"' EXIT
 run unstamped env \
-    -u CONSTELLATION_HOST_POSTURE_SOURCE_REPOSITORY -u CONSTELLATION_HOST_POSTURE_SOURCE_COMMIT \
-    -u CONSTELLATION_HOST_POSTURE_SOURCE_TREE_DIGEST -u CONSTELLATION_HOST_POSTURE_TOOLCHAIN_IDENTITY \
-    -u CONSTELLATION_HOST_POSTURE_TARGET_TRIPLE -u CONSTELLATION_HOST_POSTURE_BUILD_PROFILE \
-    -u CONSTELLATION_HOST_POSTURE_ENABLED_FEATURES_JSON -u CONSTELLATION_HOST_POSTURE_CARGO_LOCK_DIGEST \
-    -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER -u CARGO_BUILD_RUSTC_WRAPPER \
-    -u CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER -u CARGO_BUILD_BUILD_DIR CARGO_TARGET_DIR="$unstamped" \
+    --unset=CONSTELLATION_HOST_POSTURE_SOURCE_REPOSITORY --unset=CONSTELLATION_HOST_POSTURE_SOURCE_COMMIT \
+    --unset=CONSTELLATION_HOST_POSTURE_SOURCE_TREE_DIGEST --unset=CONSTELLATION_HOST_POSTURE_TOOLCHAIN_IDENTITY \
+    --unset=CONSTELLATION_HOST_POSTURE_TARGET_TRIPLE --unset=CONSTELLATION_HOST_POSTURE_BUILD_PROFILE \
+    --unset=CONSTELLATION_HOST_POSTURE_ENABLED_FEATURES_JSON --unset=CONSTELLATION_HOST_POSTURE_CARGO_LOCK_DIGEST \
+    --unset=RUSTC_WRAPPER --unset=RUSTC_WORKSPACE_WRAPPER --unset=CARGO_BUILD_RUSTC_WRAPPER \
+    --unset=CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER --unset=CARGO_BUILD_BUILD_DIR CARGO_TARGET_DIR="$unstamped" \
     cargo test --locked -p constellation-host-posture --release --lib \
     tests::build_probe_never_invents_an_unset_identity -- --exact --ignored
 run release cargo build --locked --release -p constellation-host-posture -p constellation-status-projection --bins
@@ -97,3 +97,10 @@ if ok:
 print("qualification inputs: %d tests passed, all commands passed: %s" % (total, ok))
 sys.exit(0 if ok else 1)
 PY
+# Validate the frozen receipt with the same decoder used by prepare-qualification.
+# Retain this post-check beside the receipt so it does not hash its own output.
+run enrollment-decoder env HOST_POSTURE_QUALIFICATION_INPUT_DIR="$OUT" \
+    cargo test --locked -p constellation-host-posture --release --lib \
+    tests::packaged_qualification_evidence_decodes_for_enrollment -- --exact --ignored
+[[ $(cat "$R/$i-enrollment-decoder.exit") == 0 ]]
+grep -Fxq 'test tests::packaged_qualification_evidence_decodes_for_enrollment ... ok' "$R/$i-enrollment-decoder.stdout"
