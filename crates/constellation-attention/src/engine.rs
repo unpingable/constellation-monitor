@@ -28,6 +28,8 @@ use crate::util::{format_seconds, read_bounded, truncate, write_atomic};
 
 pub const REPORT_SCHEMA: &str = "constellation.attention_report.v1";
 const INPUT_UNAVAILABLE: &str = "evaluator-input-unavailable";
+const DEPENDENCY_NOTICE_RULES: [&str; 2] =
+    ["service-not-doing-its-job", "service-endpoint-unavailable"];
 
 pub struct PassOptions {
     pub dry_run: bool,
@@ -199,6 +201,85 @@ fn follow_up(
         ("failed" | "refused", Some(_)) => Some((Operation::Submit, true)),
         _ => None,
     }
+}
+
+/// Only independent, currently reportable upstream notices can stand in for
+/// a dependent's first notification. A fresh trigger goes through the normal
+/// planner, and a previously attempted trigger needs confirmed acceptance.
+fn dependency_sources<'a>(
+    config: &Config,
+    rules: &[EffectiveRule],
+    observed: &BTreeMap<String, Observed>,
+    state: &State,
+    dependencies: &'a inputs::EstateDependencies,
+    now: i64,
+) -> BTreeSet<&'a str> {
+    let mut sources = BTreeSet::new();
+    if !config.routes.delivers(INTENT_V1) {
+        return sources;
+    }
+    for parent in dependencies
+        .down
+        .values()
+        .flatten()
+        .collect::<BTreeSet<_>>()
+    {
+        // A direct child of another observed failure cannot act as a root.
+        // This also ensures a cycle cannot mute all of its own alerts.
+        if dependencies.down.contains_key(parent)
+            || config
+                .inputs
+                .estate
+                .as_ref()
+                .is_some_and(|input| input.retired_services.contains(parent))
+        {
+            continue;
+        }
+        let visible = DEPENDENCY_NOTICE_RULES.iter().any(|&name| {
+            let Ok(key) = ConditionKey::new(&config.site, "service", name, Some(parent)) else {
+                return false;
+            };
+            let Some(rule) =
+                rule_for(rules, name).filter(|rule| rule.enabled && rule.class == Class::Notice)
+            else {
+                return false;
+            };
+            let id = key.id();
+            if config
+                .suspensions
+                .iter()
+                .any(|suspension| suspension.covers(&key))
+                || !observed
+                    .get(&id)
+                    .is_some_and(|item| item.observation == Observation::Present)
+            {
+                return false;
+            }
+            let Some(existing) = state.conditions.get(&id) else {
+                return false;
+            };
+            if existing.active {
+                return existing.last_intent.get("notice").is_some_and(|last| {
+                    last.action == Action::Trigger.as_str()
+                        && last.route == config.routes.notice_route
+                        && last.outcome == "accepted"
+                        && existing.transition_at.is_some_and(|at| {
+                            intent::event_id(&key, Action::Trigger, at) == last.transition_id
+                        })
+                });
+            }
+            step(
+                &mut existing.clone(),
+                Observation::Present,
+                rule.persistence_seconds(),
+                now,
+            ) == Some(Action::Trigger)
+        });
+        if visible {
+            sources.insert(parent.as_str());
+        }
+    }
+    sources
 }
 
 struct Lock {
@@ -462,6 +543,10 @@ fn evaluate_locked(
         .map(|report| (report.label.as_str(), report.status))
         .collect();
 
+    let dependencies = read.estate_dependencies.as_ref();
+    let dependency_sources = dependencies.map_or_else(BTreeSet::new, |dependencies| {
+        dependency_sources(config, &rules, &observed, &state, dependencies, now)
+    });
     let ids: BTreeSet<String> = observed
         .keys()
         .cloned()
@@ -470,6 +555,8 @@ fn evaluate_locked(
     let mut transitions: Vec<(String, Action, ResolveReason)> = Vec::new();
     // Conditions whose deferred page is due this pass (page route only).
     let mut deferred_pages: BTreeSet<String> = BTreeSet::new();
+    let mut dependency_released = BTreeSet::new();
+    let mut dependency_unsent = BTreeSet::new();
     let mut condition_reports = Vec::new();
     let mut persistent_incidents = Vec::new();
     let mut suppressed = Vec::new();
@@ -490,6 +577,7 @@ fn evaluate_locked(
                 last_intent: BTreeMap::new(),
                 pending_trigger: BTreeMap::new(),
                 page_deferred: false,
+                dependency_trigger_held: false,
             }
         });
         if let Some(item) = item {
@@ -546,7 +634,7 @@ fn evaluate_locked(
         // A suspended definition is held, never evaluated: an open condition stays
         // open (no recovery is claimed) and nothing triggers.
         let suspension = config.suspensions.iter().find(|s| s.covers(&condition.key));
-        let (observation, note) = match suspension {
+        let (observation, mut note) = match suspension {
             Some(s) => (
                 Observation::Unknown,
                 format!("suspended by {}: {}", s.owner, s.reason),
@@ -575,7 +663,54 @@ fn evaluate_locked(
         // A resolve clears first_seen and clear_since: keep when the window
         // ended and when the clear began, to name the resolve reason.
         let (opened_at, cleared_at) = (condition.first_seen, condition.clear_since.unwrap_or(now));
+        let prior_transition = condition.transition_at;
         let transition = step(condition, observation, persistence, now);
+        let upstream = dependencies
+            .filter(|_| {
+                condition.key.component == "service"
+                    && condition.key.site == config.site
+                    && DEPENDENCY_NOTICE_RULES.contains(&condition.key.rule.as_str())
+                    && rule.is_some_and(|rule| rule.class == Class::Notice)
+            })
+            .and_then(|dependencies| {
+                let target = condition.key.target_class.as_ref()?;
+                let parent = dependencies
+                    .down
+                    .get(target)?
+                    .iter()
+                    .find(|parent| dependency_sources.contains(parent.as_str()))?;
+                Some((dependencies, parent))
+            });
+        if transition == Some(Action::Trigger) && upstream.is_some() {
+            condition.dependency_trigger_held = true;
+        }
+        if condition.dependency_trigger_held {
+            if transition == Some(Action::Resolve) {
+                condition.dependency_trigger_held = false;
+                dependency_unsent.insert(id.clone());
+                suppressed.push(json!({
+                    "condition_id": id,
+                    "transition_id": prior_transition.map(|at| intent::event_id(&condition.key, Action::Trigger, at)),
+                    "reason": "dependency_trigger_never_sent",
+                }));
+            } else if let Some((evidence, parent)) = upstream {
+                dependency_unsent.insert(id.clone());
+                note.push_str(&format!(
+                    "; first notification held while direct dependency {parent} is DOWN"
+                ));
+                suppressed.push(json!({
+                    "condition_id": id,
+                    "transition_id": condition.transition_at.map(|at| intent::event_id(&condition.key, Action::Trigger, at)),
+                    "reason": "dependency_down",
+                    "upstream_service": parent,
+                    "estate_generated_at": evidence.generated_at,
+                    "estate_registry_sha256": evidence.registry_sha256,
+                }));
+            } else if observation == Observation::Present {
+                condition.dependency_trigger_held = false;
+                dependency_released.insert(id.clone());
+            }
+        }
         let (policy, window) =
             config.response_policy(&condition.key.rule, condition.key.target_class.as_deref());
         let window_until =
@@ -641,6 +776,7 @@ fn evaluate_locked(
             "response_policy": policy.as_str(),
             "remediation_window_until": window_until,
             "page_deferred": condition.page_deferred,
+            "dependency_trigger_held": condition.dependency_trigger_held,
             "suspended": suspension,
         }));
     }
@@ -654,7 +790,13 @@ fn evaluate_locked(
     let notice_route = config.routes.notice_route.clone();
     let work: Vec<(String, Action, ResolveReason, bool)> = transitions
         .iter()
+        .filter(|(id, _, _)| !dependency_unsent.contains(id))
         .map(|(id, action, reason)| (id.clone(), *action, *reason, false))
+        .chain(
+            dependency_released
+                .iter()
+                .map(|id| (id.clone(), Action::Trigger, ResolveReason::Recovered, false)),
+        )
         .chain(
             deferred_pages
                 .iter()
@@ -699,7 +841,7 @@ fn evaluate_locked(
             }
         }
         let stable_event_id = intent::event_id(&condition.key, action, now);
-        let transition_id = if *page_only {
+        let transition_id = if *page_only || dependency_released.contains(id) {
             intent::event_id(
                 &condition.key,
                 Action::Trigger,
@@ -797,6 +939,7 @@ fn evaluate_locked(
         .iter()
         .map(|(id, _, _)| id)
         .chain(deferred_pages.iter())
+        .chain(dependency_released.iter())
         .collect();
     let mut unreadable: Vec<IntentReport> = Vec::new();
     for (id, condition) in &mut state.conditions {

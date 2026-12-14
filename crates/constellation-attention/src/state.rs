@@ -58,6 +58,9 @@ pub struct ConditionState {
     /// remediation window.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub page_deferred: bool,
+    /// An active service episode whose first trigger has never been submitted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dependency_trigger_held: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

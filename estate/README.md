@@ -122,6 +122,8 @@ report includes the observations made in that same pass for direct dependencies
 (`dependencies[].service` and `dependencies[].verdict`). The dependent's verdict
 comes from its own observations. This keeps one target failure from creating
 additional service faults for every dependent.
+For the effect of a direct, evidenced upstream outage on notification
+delivery, see [Attention's dependency notifications](../docs/ATTENTION.md#direct-dependency-notifications).
 
 Use Python 3.11 or later to render. Host collection from rendered JSON runs on
 Python 3.10 or later. Rendering replaces the service list in `base.json` and

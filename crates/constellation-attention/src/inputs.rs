@@ -174,9 +174,17 @@ impl InputReport {
     }
 }
 
+/// Direct same-pass DOWN edges, independently corroborated by each parent's row.
+pub struct EstateDependencies {
+    pub generated_at: String,
+    pub registry_sha256: String,
+    pub down: BTreeMap<String, Vec<String>>,
+}
+
 pub struct InputsRead {
     pub reports: Vec<InputReport>,
     pub observed: Vec<Observed>,
+    pub estate_dependencies: Option<EstateDependencies>,
     /// Evaluation-history mode: the NQ status input's label and its updated
     /// watcher roster, to be remembered in the state.
     pub nq_watchers: Option<(String, BTreeMap<String, i64>)>,
@@ -212,6 +220,7 @@ pub fn read_all(context: &Context<'_>) -> InputsRead {
     let mut read = InputsRead {
         reports: Vec::new(),
         observed: Vec::new(),
+        estate_dependencies: None,
         nq_watchers: None,
     };
     for input in &context.config.inputs.host_posture {
@@ -1492,6 +1501,9 @@ fn estate(context: &Context<'_>, input: &EstateInput, read: &mut InputsRead, sta
         );
     }
     read.reports.push(report);
+    if stale.is_none() && document["site"].as_str() == Some(context.config.site.as_str()) {
+        read.estate_dependencies = estate_dependencies(&document, &services);
+    }
     for service in &services {
         let Some(name) = service.get("name").and_then(Value::as_str) else {
             continue;
@@ -1536,6 +1548,71 @@ fn estate(context: &Context<'_>, input: &EstateInput, read: &mut InputsRead, sta
         stale.as_deref(),
         document.get("generated_at"),
     );
+}
+
+fn estate_dependencies(document: &Value, services: &[Value]) -> Option<EstateDependencies> {
+    let generated_at = document["generated_at"].as_str()?;
+    let registry_sha256 = document["registry_sha256"].as_str()?;
+    if registry_sha256.len() != 64
+        || !registry_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return None;
+    }
+    let mut rows = BTreeMap::new();
+    for service in services {
+        let Some(name) = service["name"].as_str() else {
+            continue;
+        };
+        rows.entry(name)
+            .and_modify(|row| *row = None)
+            .or_insert(Some(service));
+    }
+    let mut down = BTreeMap::new();
+    for (&name, row) in &rows {
+        let Some(dependencies) = row.and_then(|row| row["dependencies"].as_array()) else {
+            continue;
+        };
+        let mut seen = BTreeSet::new();
+        let mut parents = Vec::new();
+        for dependency in dependencies {
+            let Some(parent) = dependency["service"].as_str() else {
+                parents.clear();
+                break;
+            };
+            let verdict = dependency["verdict"].as_str();
+            if parent == name
+                || !seen.insert(parent)
+                || crate::condition::validate_token("dependency service", parent, 48).is_err()
+                || !matches!(
+                    verdict,
+                    Some("OK" | "DEGRADED" | "DOWN" | "PAUSED" | "UNKNOWN")
+                )
+            {
+                parents.clear();
+                break;
+            }
+            if verdict == Some("DOWN")
+                && rows
+                    .get(parent)
+                    .and_then(|row| *row)
+                    .and_then(|row| row["verdict"].as_str())
+                    == Some("DOWN")
+            {
+                parents.push(parent.to_owned());
+            }
+        }
+        if !parents.is_empty() {
+            parents.sort_unstable();
+            down.insert(name.to_owned(), parents);
+        }
+    }
+    Some(EstateDependencies {
+        generated_at: generated_at.to_owned(),
+        registry_sha256: registry_sha256.to_owned(),
+        down,
+    })
 }
 
 /// `remediation-journal-critical`: the remediation consumer's own

@@ -576,7 +576,8 @@ completion from saved reports. Current inputs alone do not substitute for it.
 their trigger, oldest first. Each entry has its incident reference, age
 and current observation. An unknown or suspended episode is still open.
 `suppressed_notifications` counts and identifies held retry and recovery
-decisions for the pass. A waiting retry includes its route, transition,
+decisions for the pass, including first notifications held behind a direct
+dependency. A waiting retry includes its route, transition,
 event, and next eligible time. The unresolved delivery stays visible
 during that wait. A pending metric rule holds an existing episode and
 breaks its clear interval. Its report entry counts the hold decision.
@@ -619,6 +620,43 @@ continue to use the configured site. Each service is one condition,
 
 The rule is notice-only. Slack is the operator's channel, and the rule is not
 in NQ's page anchor set.
+
+### Direct dependency notifications
+
+Declare a service's direct dependencies in its existing authored
+`services.d/*.toml`. Render and approve the estate registry using the normal
+[service declaration workflow](../estate/README.md#authored-service-declarations).
+Attention uses the resulting site's estate report. The dependency verdict and
+the upstream's own row must both report `DOWN` in the same fresh collection.
+The upstream must have a first notice due in this pass or an accepted notice
+for its active episode on the current notice route. Stale or missing evidence
+and other verdicts leave the dependent's notice eligible. The ordinary
+persistence bounds still apply.
+
+Only first notices for `service-not-doing-its-job` and
+`service-endpoint-unavailable` on exact service names can be held. An upstream
+with its own confirmed failed dependency cannot hold another notice. This
+limits the hold to one declared edge from a visible upstream. Cycles leave
+their notices eligible. Unit-keyed NQ conditions, pages, remediation and
+retries or resolutions of submitted notifications follow their existing paths.
+
+The dependent stays active in the report and in incident history with its
+original observation and opening time. The detection note identifies the hold.
+Inspect `suppressed_notifications.entries` for `dependency_down`, the upstream
+name, the estate collection time, and the registry digest.
+`dependency_trigger_held` marks an active episode awaiting its first notice.
+A held notice stays pending across a restart, and Attention reads fresh
+dependency evidence on every pass. When that evidence expires, the upstream
+recovers, or its notice cannot be delivered, a currently present dependent
+can send against the original transition. An unknown dependent waits for a
+current observation. A dependent that clears through the normal confirmation
+window closes with `dependency_trigger_never_sent` and no delivery outcome.
+
+For rollback to an Attention version predating this feature, first retire the
+relevant dependency edges through the approved registry while this version
+is still running. Wait for the held episodes to notify or recover through fresh
+observations. The older state reader refuses an active pending-hold field.
+Preserve state and incident history through the package change.
 
 One estate condition pages: `remediation-journal-critical`,
 `service:remediation-journal-critical:remediation-consumer`, over the same

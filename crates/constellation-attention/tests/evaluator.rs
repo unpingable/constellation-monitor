@@ -15,6 +15,9 @@ use tempfile::TempDir;
 const T0: i64 = 1_790_942_400; // 2026-10-02T12:00:00Z
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 
+#[path = "support/dependency_suppression.rs"]
+mod dependency_suppression;
+
 #[path = "support/nq_failure_precedence.rs"]
 mod nq_failure_precedence;
 
