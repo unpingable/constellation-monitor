@@ -401,15 +401,47 @@ fn repeated_capacity_exchanges_expire_at_the_shorter_source_window() {
     let fact = fact_for(&verified, &policy, CONDITION_KEY).expect("capacity fact");
     // Keep the actual capacity certificate and choose receiver-side measurement
     // times near its deadline. No sleeps or receiver clock adjustments.
-    const REMAINING_WINDOWS: [u64; 3] = [20_000, 5_000, 0];
     let mut previous_digest = None;
-    for remaining in REMAINING_WINDOWS {
+    for (remaining, lifetime, disposition, refusal) in [
+        (
+            20_000,
+            Some(20_000),
+            LivePresentSupportDispositionV1::SupportedCurrent,
+            None,
+        ),
+        (
+            5_000,
+            Some(5_000),
+            LivePresentSupportDispositionV1::SupportedCurrent,
+            None,
+        ),
+        (
+            5_000,
+            Some(ROW_FRAME_VALIDITY_MS - 1),
+            LivePresentSupportDispositionV1::SupportedCurrent,
+            Some("invalid_source_window"),
+        ),
+        (
+            0,
+            Some(1),
+            LivePresentSupportDispositionV1::SupportedCurrent,
+            Some("invalid_source_window"),
+        ),
+        (
+            0,
+            None,
+            LivePresentSupportDispositionV1::Expired,
+            Some("no_present_support"),
+        ),
+    ] {
         assert!(remaining < ROW_FRAME_VALIDITY_MS);
         let measured_at = deadline.checked_sub(remaining).expect("source clock");
         assert!(measured_at >= certificate.evaluated_at_monotonic_ms);
         let request = LivePresentSupportRequestV1 {
             schema: LIVE_PRESENT_SUPPORT_REQUEST_SCHEMA_V1.to_owned(),
-            request_nonce: LivePresentSupportNonce::new(format!("nonce:short-window:{remaining}")),
+            request_nonce: LivePresentSupportNonce::new(format!(
+                "nonce:short-window:{remaining}:{lifetime:?}"
+            )),
             consumer: certificate.consumer.clone(),
             subject_scope: certificate.subject_scope.clone(),
             reliance_context: certificate.context.clone(),
@@ -423,14 +455,6 @@ fn repeated_capacity_exchanges_expire_at_the_shorter_source_window() {
             receiver_clock_id: snapshot.monotonic_epoch.clock_id.clone(),
         };
         let anchor = LiveQueryAnchorV1::begin(&request).expect("query anchor");
-        let (disposition, lifetime) = if remaining == 0 {
-            (LivePresentSupportDispositionV1::Expired, None)
-        } else {
-            (
-                LivePresentSupportDispositionV1::SupportedCurrent,
-                Some(remaining),
-            )
-        };
         let response = LivePresentSupportResponseV1::new(
             request.clone(),
             request.receiver.clone(),
@@ -449,22 +473,16 @@ fn repeated_capacity_exchanges_expire_at_the_shorter_source_window() {
             verified.evidence_ref(),
             ROW_FRAME_VALIDITY_MS,
         );
-        if remaining == 0 {
+        if let Some(code) = refusal {
             assert_eq!(
-                admitted.expect_err("expired source must be refused").code,
-                "no_present_support"
+                admitted
+                    .expect_err("invalid or expired source must be refused")
+                    .code,
+                code
             );
-            let artifact = project(
-                &policy,
-                std::slice::from_ref(&fact),
-                &[],
-                &[],
-                ProjectionMomentV1::now(NOW),
-            )
-            .expect("unavailable projection");
-            assert_eq!(artifact.aggregate_state, ProjectedStateV1::Unknown);
         } else {
             let support = admitted.expect("positive source support");
+            assert_eq!(support.evidence_id(), fact.evidence_id);
             let now = std::time::Instant::now();
             assert_eq!(
                 support.certificate_id(),
@@ -479,6 +497,7 @@ fn repeated_capacity_exchanges_expire_at_the_shorter_source_window() {
                 local <= remaining,
                 "local window {local} ms exceeds source remainder {remaining} ms"
             );
+            // The adapter exposes a remaining interval only while it is positive.
             assert_eq!(
                 support.usable_remaining_ms_at(now + Duration::from_millis(remaining)),
                 None

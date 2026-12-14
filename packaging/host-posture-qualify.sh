@@ -12,6 +12,10 @@ mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd -P)
 cd "$WORK"
 export CONSTELLATION_HOST_POSTURE_TOOLCHAIN_IDENTITY="${CONSTELLATION_HOST_POSTURE_TOOLCHAIN_IDENTITY:-$(rustc --version)}"
+[[ ${CONSTELLATION_HOST_POSTURE_SOURCE_COMMIT:-} == "$COMMIT" ]] || {
+    echo 'qualification source commit must agree with the release stamp' >&2
+    exit 2
+}
 R=$OUT/run
 mkdir "$R"
 sha256sum "$BIN" > "$R/binary-before.sha256"
@@ -42,7 +46,8 @@ run unstamped env \
     -u CONSTELLATION_HOST_POSTURE_SOURCE_TREE_DIGEST -u CONSTELLATION_HOST_POSTURE_TOOLCHAIN_IDENTITY \
     -u CONSTELLATION_HOST_POSTURE_TARGET_TRIPLE -u CONSTELLATION_HOST_POSTURE_BUILD_PROFILE \
     -u CONSTELLATION_HOST_POSTURE_ENABLED_FEATURES_JSON -u CONSTELLATION_HOST_POSTURE_CARGO_LOCK_DIGEST \
-    -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER CARGO_TARGET_DIR="$unstamped" \
+    -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER -u CARGO_BUILD_RUSTC_WRAPPER \
+    -u CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER -u CARGO_BUILD_BUILD_DIR CARGO_TARGET_DIR="$unstamped" \
     cargo test --locked -p constellation-host-posture --release --lib \
     tests::build_probe_never_invents_an_unset_identity -- --exact --ignored
 run release cargo build --locked --release -p constellation-host-posture -p constellation-status-projection --bins
@@ -53,29 +58,30 @@ python3 - "$R" "$OUT" "$COMMIT" <<'PY'
 import glob, hashlib, json, os, re, sys
 run, out, commit = sys.argv[1:]
 d = lambda p: "sha256:" + hashlib.sha256(open(p, "rb").read()).hexdigest()
-identity_tests = {
-    "stamped": "tests::build_probe_preserves_supplied_identity",
-    "unstamped": "tests::build_probe_never_invents_an_unset_identity",
+required_witnesses = {
+    "focused": ["tests::packaged_example_decodes_with_the_owner_schema",
+                "tests::service_local_custody_and_withdrawal_bounds_fail_closed"],
+    "stamped": ["tests::build_probe_preserves_supplied_identity"],
+    "unstamped": ["tests::build_probe_never_invents_an_unset_identity"],
 }
 results, total, ok = [], 0, True
-confirmed_identity = set()
+confirmed = set()
 for argv in sorted(glob.glob(os.path.join(run, "*.argv.json")), key=lambda p: int(os.path.basename(p).split("-")[0])):
     stem = argv[:-len(".argv.json")]
     name = os.path.basename(stem).split("-", 1)[1]
     code = int(open(stem + ".exit").read())
     tests = None
-    if name in ("focused", "workspace", *identity_tests):
+    if name in ("workspace", *required_witnesses):
         stdout = open(stem + ".stdout").read()
         tests = sum(int(n) for n in re.findall(r"^test result: \w+\. (\d+) passed", stdout, re.M))
         total += tests
-        if name in identity_tests:
-            expected = f"test {identity_tests[name]} ... ok"
-            if code == 0 and tests == 1 and expected in stdout.splitlines():
-                confirmed_identity.add(name)
+        if name in required_witnesses and code == 0 and (name == "focused" or tests == 1):
+            if all(f"test {test} ... ok" in stdout.splitlines() for test in required_witnesses[name]):
+                confirmed.add(name)
     ok = ok and code == 0
     results.append({"sequence": int(os.path.basename(stem).split("-")[0]), "argv": json.load(open(argv)), "exit_code": code,
                     "stdout_digest": d(stem + ".stdout"), "stderr_digest": d(stem + ".stderr"), "observed_test_count": tests})
-ok = ok and confirmed_identity == set(identity_tests)
+ok = ok and confirmed == set(required_witnesses)
 res = {"schema_version": 1, "command_results": results, "total_tests_passed": total, "all_required_commands_passed": ok}
 with open(os.path.join(out, "results.json"), "x") as stream:
     stream.write(json.dumps(res, separators=(",", ":")))
