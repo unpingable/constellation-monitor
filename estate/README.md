@@ -95,6 +95,9 @@ identities before installation, run `metric-alerts-collect.py --check-targets
 
 ## Authored service declarations
 
+On Python 3.10, install the distribution's `python3-tomli` package for registry
+rendering. Python 3.11 and newer supply the TOML parser in their standard library.
+
 Author one TOML file per service and render it into the estate registry before
 installation. Keep the approved registry in the versioned deployment inventory
 off-host. A missing declaration, runtime, collector or host leaves the intended

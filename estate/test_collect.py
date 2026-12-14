@@ -36,6 +36,19 @@ def fake_run(table):
     return run
 
 
+def test_render_registry_uses_tomli_without_stdlib_toml(tmp_path, monkeypatch):
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
+
+    monkeypatch.setitem(sys.modules, "tomli", tomllib)
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+    (tmp_path / "app.toml").write_text('name="app"\nruntime={systemd="app.service"}\n')
+    registry = c.derive_registry({"schema": c.REGISTRY_SCHEMA}, tmp_path)
+    assert registry["services"] == [{"name": "app", "runtime": {"systemd": "app.service"}}]
+
+
 def test_approved_declaration_survives_loss_and_tracks_same_pass_dependencies(tmp_path, monkeypatch):
     authored = tmp_path / "authored"
     authored.mkdir()

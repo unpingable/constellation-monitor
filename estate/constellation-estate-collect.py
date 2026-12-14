@@ -67,7 +67,10 @@ def read_declaration(path):
 
 def derive_registry(base, directory, declaration_root=None):
     """Render the expected set from authored input without contacting the target."""
-    import tomllib  # Rendering requires Python 3.11+. JSON collection also runs on 3.10.
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
 
     root = Path(declaration_root) if declaration_root is not None else Path(directory).resolve()
     if not root.is_absolute():
