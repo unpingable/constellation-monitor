@@ -40,3 +40,20 @@ The bounded machine interface for the Operations Board is
 [`inspect`](INSPECTION.md). It returns unresolved and recently resolved incidents,
 exact attempts, retained history, sync metadata and explicit missing fields.
 The UI lives in Constellation Workbench, separate from this lifecycle owner.
+
+## Open metric history for a retained incident
+
+When a site uses Grafana, `constellation-incidents show ID` and
+`constellation-incidents inspect --id ID` can include links to the matching
+host, service and alert history. Set the exact scrape labels and the Grafana
+base URL in `/etc/constellation-incidents/incidents.json`, or pass `--config`
+before the command. This configuration uses a loopback Grafana instance.
+
+```json
+{"grafana":{"site":"example","host":"example-host","base_url":"http://127.0.0.1:3100"}}
+```
+
+The links start thirty minutes before the retained first detection and extend
+through at least thirty minutes after it. A site can still inspect retained
+incidents when Grafana, its link helper, or the optional configuration is
+unavailable.

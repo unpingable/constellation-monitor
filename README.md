@@ -62,6 +62,12 @@ Start with the [operator guide](HOWTO.md), the
 its separately pinned Constellation NQ and Nightshift revisions; this
 repository alone does not supply their responsibilities.
 
+For conventional monitoring, use the [estate collector](estate/README.md)
+for service declarations and [HTTP journeys](estate/journeys/README.md) for
+client-visible checks. The [Monitored guide](docs/MONITORED.md) covers coverage,
+current evidence and the installed read-only reader. The
+[diagnostic guide](diagnostic/README.md) covers host and useful-work history.
+
 ## Core claim boundary
 
 A received pulse can establish only that an identified observer emitted a
