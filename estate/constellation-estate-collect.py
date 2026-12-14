@@ -22,15 +22,26 @@ the telemetry exporter and the dashboard read. Verdicts:
   OK        running and every required concern PRESENT (or NOT_APPLICABLE)
 Read-only towards services. Never shells out through a shell; argv is executed directly with a timeout.
 """
-import argparse, concurrent.futures, fnmatch, hashlib, json, math, os, selectors, shutil, signal, subprocess, sys, tempfile, time, urllib.request
+import argparse, concurrent.futures, fnmatch, hashlib, json, math, os, pwd, selectors, shutil, signal, stat, subprocess, sys, tempfile, time, urllib.request
 from contextlib import closing
 from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
 
 REGISTRY_SCHEMA = "constellation.estate_registry/v1"
 OUTPUT_SCHEMA = "constellation.estate/v1"
 STATUS_SCHEMA = "project.ops.status/v1"
 OK_STATES = {"PRESENT", "NOT_APPLICABLE"}
 NAME_OK = set("abcdefghijklmnopqrstuvwxyz0123456789-")
+THRESHOLD_KEYS = {
+    "last_success_age_seconds", "cursor_lag_seconds", "output_age_seconds", "store_bytes",
+    "wal_growth_bytes", "backup_age_seconds", "metrics_observation_age_seconds",
+}
+DECLARATION_FIELDS = {
+    "name", "role", "runtime", "status", "declared", "contract", "hold", "timers", "probes",
+    "dependencies", "health_url", "metrics_url", "status_command", "status_user", "thresholds",
+}
+DECLARATION_BYTES = 1 << 16
 
 
 def parse_utc(value):
@@ -42,6 +53,61 @@ def parse_utc(value):
 
 def now_iso(t=None):
     return datetime.fromtimestamp(time.time() if t is None else t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def read_declaration(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise ValueError("service declaration must be a regular file")
+        raw = source.read(DECLARATION_BYTES + 1)
+    if len(raw) > DECLARATION_BYTES:
+        raise ValueError("service declaration exceeds 64 KiB")
+    return raw
+
+
+def derive_registry(base, directory, declaration_root=None):
+    """Render the expected set from authored input without contacting the target."""
+    import tomllib  # Rendering requires Python 3.11+. JSON collection also runs on 3.10.
+
+    root = Path(declaration_root) if declaration_root is not None else Path(directory).resolve()
+    if not root.is_absolute():
+        raise ValueError("declaration-root must be absolute")
+    services, pins = [], []
+    for path in sorted(Path(directory).glob("*.toml")):
+        raw = read_declaration(path)
+        service = tomllib.loads(raw.decode("utf-8"))
+        unknown = set(service) - DECLARATION_FIELDS
+        if unknown:
+            raise ValueError("unknown declaration fields in %s: %s" % (path.name, ", ".join(sorted(unknown))))
+        if sum(key in service for key in ("status", "health_url", "status_command")) > 1:
+            raise ValueError("choose status, health_url or status_command in %s" % path.name)
+        if "health_url" in service:
+            service["status"] = {"kind": "http", "url": service.pop("health_url")}
+        if "status_command" in service:
+            service["status"] = {"kind": "project-ops-status", "argv": service.pop("status_command"),
+                                 "user": service.pop("status_user", None)}
+        elif "status_user" in service:
+            raise ValueError("status_user requires status_command")
+        services.append(service)
+        pins.append({"name": service.get("name"), "path": str(root / path.name),
+                     "sha256": hashlib.sha256(raw).hexdigest()})
+    if not services:
+        raise ValueError("no service declarations in %s" % directory)
+    result = dict(base, services=services, service_declarations=pins)
+    validate(result)
+    result["services"].sort(key=lambda service: service["name"])
+    result["service_declarations"].sort(key=lambda pin: pin["name"])
+    return result
+
+
+def declaration_discrepancy(pin, timeout):
+    rc, out, _ = run([sys.executable, "-I", os.path.abspath(__file__), "--probe-worker",
+                      "declaration_digest", pin["path"]], timeout, limit=128)
+    if rc != 0:
+        return "approved declaration unavailable: " + pin["path"]
+    if json.loads(out) != pin["sha256"]:
+        return "installed declaration differs from approved registry: " + pin["path"]
+    return None
 
 
 def kill_and_reap(p, original):
@@ -129,31 +195,98 @@ def parse_concerns(path):
     return [c["id"] for c in ids if c["required"]]
 
 
-def unit_props(unit, timeout, props):
-    rc, out, _ = run(["systemctl", "show", unit, "-p", ",".join(props)], timeout)
-    return dict(line.split("=", 1) for line in out.decode().splitlines() if "=" in line)
+def unit_props(unit, timeout, props, *, strict=False):
+    rc, out, _ = run(["systemctl", "show", unit, "-p", ",".join(props)], timeout,
+                     env={"TZ": "UTC"} if strict else None)
+    values = dict(line.split("=", 1) for line in out.decode().splitlines() if "=" in line)
+    if strict and rc and values.get("LoadState") != "not-found":
+        raise RuntimeError("systemctl show failed for %s (status %d)" % (unit, rc))
+    return values
 
 
-def timer_concern(spec, timeout):
-    """A timer is part of its service's job: armed, and its last run did not fail (unless result checks are off)."""
+def deadline_timestamp(value):
+    """Read an authored portable instant, or None for an invalid value."""
+    if finite_nonnegative(value):
+        return float(value)
+    if not isinstance(value, str):
+        return None
+    try:
+        iso = value[:-1] + "+00:00" if value.endswith("Z") else value
+        parsed = datetime.fromisoformat(iso)
+        seconds = parsed.timestamp() if parsed.tzinfo is not None else None
+        return seconds if finite_nonnegative(seconds) else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def scheduled_result(spec, service, now):
+    """Evaluate an acquired systemd activation snapshot against an authored deadline."""
+    if service.get("LoadState") == "not-found":
+        return "DEGRADED", "timer target is missing"
+    if service.get("ActiveState") in {"activating", "deactivating", "reloading"}:
+        return "UNKNOWN", "run in progress; successful completion history unavailable"
+    if not service.get("ActiveState") or not service.get("Result"):
+        return "UNKNOWN", "timer target result unavailable"
+    if service["Result"] != "success" or service["ActiveState"] == "failed":
+        return "DEGRADED", "last run failed (result %s, status %s)" % (service["Result"], service.get("ExecMainStatus", "?"))
+    raw_exit = service.get("ExecMainExitTimestamp")
+    if raw_exit is None or "ExecMainStatus" not in service:
+        return "UNKNOWN", "timer target completion properties unavailable"
+    if raw_exit in ("", "n/a", "never"):
+        if now >= deadline_timestamp(spec["first_result_due_at"]):
+            return "DEGRADED", "first successful result overdue"
+        return "UNKNOWN", "armed; no successful result observed"
+    try:
+        # systemctl is invoked with TZ=UTC; retain the UTC property verbatim in systemd's native format.
+        exited = datetime.strptime(raw_exit, "%a %Y-%m-%d %H:%M:%S UTC").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return "UNKNOWN", "successful result timestamp is invalid"
+    if exited > now:
+        return "UNKNOWN", "successful result timestamp is in the future"
+    if service.get("ExecMainStatus") not in {str(code) for code in spec.get("ok_status", [0])}:
+        return "DEGRADED", "last run exited with an unaccepted status"
+    if now - exited > spec.get("max_success_age_seconds", math.inf):
+        return "STALE", "last success exceeds maximum age"
+    return "PRESENT", "successful result within declared age"
+
+
+def timer_concern(spec, timeout, now=None):
+    """Observe timer arming separately from its target's completion."""
     spec = {"unit": spec} if isinstance(spec, str) else spec
-    t = unit_props(spec["unit"], timeout, ["ActiveState", "Unit", "LastTriggerUSec"])
-    svc = unit_props(t.get("Unit", ""), timeout, ["Result", "ExecMainStatus", "ActiveState"]) if t.get("Unit") else {}
+    unit = spec["unit"]
+    scheduled = "first_result_due_at" in spec
+    t = unit_props(unit, timeout, ["ActiveState", "LoadState", "Unit", "LastTriggerUSec"], strict=scheduled)
+    target = t.get("Unit")
     ok_status = [str(x) for x in spec.get("ok_status", [0])]
-    if t.get("ActiveState") != "active":
-        state, reason = "DEGRADED", "timer %s is %s" % (spec["unit"], t.get("ActiveState", "?"))
-    elif spec.get("check_result", True) and svc.get("ActiveState") == "failed" and svc.get("ExecMainStatus") not in ok_status:
-        state, reason = "DEGRADED", "last run of %s failed (status %s)" % (t.get("Unit"), svc.get("ExecMainStatus"))
+    if scheduled and not t.get("ActiveState") and t.get("LoadState") != "not-found":
+        state, reason = "UNKNOWN", "timer state unavailable"
+    elif t.get("ActiveState") != "active":
+        state, reason = "DEGRADED", "timer %s is %s" % (unit, t.get("ActiveState", "missing"))
+    elif scheduled and spec.get("target_unit", target) != target:
+        state, reason = "DEGRADED", "timer target is %s, expected %s" % (target or "missing", spec["target_unit"])
+    elif scheduled and not target:
+        state, reason = "UNKNOWN", "timer target unavailable"
+    elif scheduled:
+        service = unit_props(target, timeout, ["LoadState", "Result", "ExecMainStatus", "ActiveState", "ExecMainExitTimestamp"], strict=True)
+        state, reason = scheduled_result(spec, service, time.time() if now is None else now)
     else:
         state, reason = "PRESENT", "armed; last trigger %s" % (t.get("LastTriggerUSec") or "never")
-    return {"id": "timer." + spec["unit"], "required": True, "state": state, "reason": reason}
+        if target and spec.get("check_result", True):
+            service = unit_props(target, timeout, ["Result", "ExecMainStatus", "ActiveState"])
+            if service.get("ActiveState") == "failed" and service.get("ExecMainStatus") not in ok_status:
+                state, reason = "DEGRADED", "last run of %s failed (status %s)" % (target, service.get("ExecMainStatus"))
+    return {"id": "timer." + unit, "required": True, "state": state, "reason": reason}
 
 
-def runtime_state(spec, timeout):
+def runtime_state(spec, timeout, *, strict=False):
     if "systemd" in spec:
         unit = spec["systemd"]
-        rc, out, _ = run(["systemctl", "show", unit, "-p", "ActiveState,SubState,ActiveEnterTimestamp"], timeout)
-        props = dict(line.split("=", 1) for line in out.decode().splitlines() if "=" in line)
+        names = ["ActiveState", "SubState", "ActiveEnterTimestamp"]
+        if strict:
+            names.append("LoadState")
+        props = unit_props(unit, timeout, names, strict=strict)
+        if strict and not props.get("ActiveState") and props.get("LoadState") != "not-found":
+            raise RuntimeError("systemd runtime state unavailable")
         up = props.get("ActiveState") == "active"
         return {"kind": "systemd", "target": unit, "up": up,
                 "state": "%s/%s" % (props.get("ActiveState", "?"), props.get("SubState", "?"))}
@@ -161,8 +294,13 @@ def runtime_state(spec, timeout):
         name = spec["docker"]
         rc, out, err = run(["docker", "inspect", "--format", "{{json .State}}", name], timeout)
         if rc != 0:
+            absent = {"Error: No such object: " + name, "Error: No such container: " + name}
+            if strict and err.strip() not in absent:
+                raise RuntimeError("Docker runtime state unavailable")
             return {"kind": "docker", "target": name, "up": False, "state": "absent"}
         st = json.loads(out)
+        if strict and (not isinstance(st.get("Running"), bool) or not isinstance(st.get("Status"), str)):
+            raise ValueError("invalid Docker runtime state")
         health = (st.get("Health") or {}).get("Status")
         up = bool(st.get("Running")) and health != "unhealthy"
         return {"kind": "docker", "target": name, "up": up,
@@ -170,10 +308,22 @@ def runtime_state(spec, timeout):
     raise ValueError("runtime needs systemd or docker")
 
 
-def project_status(spec, timeout):
+def project_status(spec, timeout, *, pinned=False):
     """Run a project.ops.status/v1 producer; return (concerns, error)."""
-    rc, out, err = run(spec["argv"], spec.get("timeout_seconds", timeout), user=spec.get("user"),
-                       cwd=spec.get("cwd"), env=spec.get("environment"))
+    argv, user, env = spec["argv"], spec.get("user"), spec.get("environment")
+    if pinned:
+        # An authored account is resolved on the target. Its primary GID need
+        # not equal its UID and its name need not be "root" to have UID zero.
+        account = pwd.getpwnam(user)
+        groups = os.getgrouplist(account.pw_name, account.pw_gid)
+        if account.pw_uid == 0 or 0 in groups:
+            raise ValueError("authored command account requires a non-root UID and groups")
+        # Supply producer environment only after privileges have dropped.
+        argv = ["/usr/bin/setpriv", "--no-new-privs", "--reuid", str(account.pw_uid),
+                "--regid", str(account.pw_gid), "--groups", ",".join(map(str, groups)), "--",
+                "/usr/bin/env", "--", *[f"{key}={value}" for key, value in (env or {}).items()], *argv]
+        user, env = None, None
+    rc, out, err = run(argv, spec.get("timeout_seconds", timeout), user=user, cwd=spec.get("cwd"), env=env)
     if rc != 0:
         return None, "producer exited %d: %s" % (rc, err.strip().splitlines()[-1] if err.strip() else "")
     doc = json.loads(out)
@@ -261,10 +411,10 @@ def http_status(spec, timeout):
              "reason": "HTTP %d from %s" % (code, spec["url"]) }], None
 
 
-def evaluate(svc, timeout):
+def evaluate(svc, timeout, *, pin=None, probe_failures=(), probe_timeout=3):
     out = {"name": svc["name"], "role": svc.get("role", ""), "declared": svc.get("declared")}
     try:
-        out["runtime"] = runtime_state(svc["runtime"], timeout)
+        out["runtime"] = runtime_state(svc["runtime"], timeout, strict=pin is not None)
     except Exception as e:  # noqa: BLE001 - one service never stops the pass
         out["runtime"] = {"up": False, "state": "error", "error": str(e)[:300]}
     concerns, error = None, None
@@ -273,7 +423,7 @@ def evaluate(svc, timeout):
         try:
             kind = st["kind"]
             if kind == "project-ops-status":
-                concerns, error = project_status(st, timeout)
+                concerns, error = project_status(st, timeout, pinned=pin is not None)
             elif kind == "labelwatch-recent-watch":
                 concerns, error = recent_watch_status(st)
             elif kind == "http":
@@ -303,20 +453,54 @@ def evaluate(svc, timeout):
                                             "reason": "declared in %s, not acquired" % contract["concerns"]})
         except Exception as e:  # noqa: BLE001 - an unreadable contract is a failure, not an empty one
             error = "contract unreadable: %s" % str(e)[:200]
+    indeterminate_timers = set()
     for spec in svc.get("timers", []):
+        unit = spec if isinstance(spec, str) else spec["unit"]
         try:
-            out["concerns"].append(timer_concern(spec, timeout))
+            concern = timer_concern(spec, timeout)
         except Exception as e:  # noqa: BLE001
-            out["concerns"].append({"id": "timer." + str(spec), "required": True, "state": "UNKNOWN", "reason": str(e)[:200]})
+            concern = {"id": "timer." + unit, "required": True, "state": "UNKNOWN", "reason": str(e)[:200]}
+        out["concerns"].append(concern)
+        if not isinstance(spec, str) and "first_result_due_at" in spec and concern["state"] == "UNKNOWN":
+            indeterminate_timers.add(concern["id"])
+    if pin is not None or "metrics_url" in svc:
+        discrepancies = []
+        if pin is not None:
+            try:
+                problem = declaration_discrepancy(pin, probe_timeout)
+            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+                problem = "approved declaration could not be acquired: " + pin["path"]
+            if problem:
+                discrepancies.append(problem)
+            if not out["runtime"].get("up"):
+                discrepancies.append("declared runtime unavailable")
+            if error or (st and st["kind"] == "http" and any(c["state"] not in OK_STATES for c in concerns or [])):
+                discrepancies.append("declared status unavailable or failed")
+            discrepancies.extend(probe_failures)
+        if "metrics_url" in svc:
+            try:
+                result, _ = http_status({"url": svc["metrics_url"]}, timeout)
+                metrics_up = result[0]["state"] == "PRESENT"
+            except (OSError, ValueError):
+                metrics_up = False
+            if not metrics_up:
+                discrepancies.append("declared metrics endpoint unavailable")
+        if discrepancies:
+            out["concerns"].append({"id": "declaration.drift", "required": True, "state": "DEGRADED",
+                                    "reason": "; ".join(discrepancies)[:400]})
     failing = [c for c in out["concerns"] if c["required"] and c["state"] not in OK_STATES]
     declared = (svc.get("declared") or {}).get("state")
     if declared == "paused":
         verdict = "PAUSED"
         reason = "declared paused since %s: %s" % (svc["declared"].get("since", "?"), svc["declared"].get("reason", ""))
+    elif pin is not None and out["runtime"].get("state") == "error":
+        verdict, reason = "UNKNOWN", "runtime observation unavailable: " + out["runtime"]["error"]
     elif not out["runtime"].get("up"):
         verdict, reason = "DOWN", "%s %s is %s" % (out["runtime"].get("kind", ""), out["runtime"].get("target", ""), out["runtime"].get("state"))
     elif error:
         verdict, reason = "UNKNOWN", error
+    elif failing and all(c["id"] in indeterminate_timers for c in failing):
+        verdict, reason = "UNKNOWN", "; ".join("%s: %s" % (c["id"], c["reason"]) for c in failing)
     elif failing:
         verdict = "DEGRADED"
         reason = "; ".join("%s %s" % (c["id"].split(".", 1)[-1], c["state"]) for c in failing)
@@ -500,7 +684,7 @@ PROBE_FAMILIES = {
 
 
 def probe_specs(reg):
-    """The P1 additive JSON surface; P2 owns TOML and derived declarations."""
+    """Expand approved file declarations into independently acquired operations."""
     specs = []
     for svc in reg["services"]:
         probes = svc.get("probes") or {}
@@ -529,10 +713,12 @@ def probe_specs(reg):
 
 def probe_worker(operation, path):
     """One read-only filesystem operation, isolated in a deadline-bound child."""
+    if operation == "declaration_digest":
+        return hashlib.sha256(read_declaration(path)).hexdigest()
     if operation == "filesystem":
-        stat = os.statvfs(path)
-        return {"filesystem_avail_bytes": stat.f_bavail * stat.f_frsize,
-                "filesystem_avail_inodes": stat.f_favail}
+        fs = os.statvfs(path)
+        return {"filesystem_avail_bytes": fs.f_bavail * fs.f_frsize,
+                "filesystem_avail_inodes": fs.f_favail}
     if operation == "sqlite":
         # Use the same resolved pathname for the main file and its WAL. A
         # declared symlink may point to a store on another filesystem.
@@ -560,9 +746,13 @@ def probe_worker(operation, path):
     if operation == "store_mtime":
         return {"store_age_seconds": max(0, observed - st.st_mtime)}
     if operation == "output_mtime":
-        return {"output_age_seconds": max(0, observed - st.st_mtime)}
+        if not 0 <= st.st_mtime <= observed:
+            raise ValueError("output mtime outside the observation clock")
+        return {"output_age_seconds": observed - st.st_mtime}
     if operation == "backup_mtime":
-        return {"backup_age_seconds": max(0, observed - st.st_mtime),
+        if not stat.S_ISREG(st.st_mode) or not 0 <= st.st_mtime <= observed:
+            raise ValueError("backup is not a regular file with a valid mtime")
+        return {"backup_age_seconds": observed - st.st_mtime,
                 "backup_created_timestamp_seconds": st.st_mtime}
     raise ValueError("unknown probe operation")
 
@@ -640,6 +830,7 @@ def collect_probes(specs, state_path, timeout, slow_seconds=600, workers=4):
                 entry["values"] = future.result()
                 entry["observed_at"] = time.time()
                 entry["success"] = True
+                entry.pop("error", None)
             except Exception as exc:  # one unavailable path must not stop another
                 entry["values"] = {}
                 entry["success"] = False
@@ -683,6 +874,23 @@ def render_probes(specs, entries, now=None):
     return "\n".join(lines) + "\n"
 
 
+def render_service_limits(reg, now):
+    """Publish approved limits and the pass clock, irrespective of target availability."""
+    services = sorted(reg["services"], key=lambda service: service["name"])
+    clock = "service_declaration_observed_timestamp_seconds"
+    lines = [f"# HELP {clock} Collector pass over an approved service declaration",
+             f"# TYPE {clock} gauge"]
+    for key in sorted(THRESHOLD_KEYS):
+        metric = f"service_{key}_limit"
+        lines.extend([f"# HELP {metric} Authored service threshold", f"# TYPE {metric} gauge"])
+        for service in services:
+            if key in service.get("thresholds", {}):
+                lines.append('%s{service="%s"} %s' % (metric, service["name"], service["thresholds"][key]))
+    for service in services:
+        lines.append('%s{service="%s"} %s' % (clock, service["name"], now))
+    return "\n".join(lines) + "\n"
+
+
 def write_textfile(path, text):
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".estate-probes-", suffix=".tmp")
     try:
@@ -697,23 +905,114 @@ def write_textfile(path, text):
             os.unlink(tmp)
 
 
+def valid_http_url(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        url = urlsplit(value)
+        return url.scheme in {"http", "https"} and bool(url.hostname) and url.username is None
+    except ValueError:
+        return False
+
+
+def validate_pinned_service(svc):
+    runtime = svc["runtime"]
+    if len(runtime) != 1 or any(not isinstance(target, str) or not target.strip() for target in runtime.values()):
+        raise ValueError("authored runtime requires one non-empty systemd or docker target")
+    if "role" in svc and not isinstance(svc["role"], str):
+        raise ValueError("authored service role must be a string")
+    if svc["name"] in {"estate-coverage", "estate-definitions"}:
+        raise ValueError("authored service name is reserved for estate supervision")
+    if "status" not in svc:
+        return
+    status = svc["status"]
+    if not isinstance(status, dict) or status.get("kind") not in {
+        "project-ops-status", "labelwatch-recent-watch", "http", "incident-snapshot",
+    }:
+        raise ValueError("unsupported authored status kind")
+    if status["kind"] == "http" and not valid_http_url(status.get("url")):
+        raise ValueError("authored HTTP status requires an HTTP(S) URL without credentials")
+    if status["kind"] == "project-ops-status":
+        user = status.get("user")
+        if not isinstance(user, str) or not user or user != user.strip() or user.lower() == "root" or user.isdecimal():
+            raise ValueError("authored command status requires an explicit non-root user name")
+        argv = status.get("argv")
+        if not isinstance(argv, list) or not argv or not argv[0] or any(not isinstance(arg, str) for arg in argv):
+            raise ValueError("authored status command must be a non-empty argv list")
+        env = status.get("environment", {})
+        if not isinstance(env, dict) or any(not key or "=" in key or not isinstance(value, str) for key, value in env.items()):
+            raise ValueError("authored status command requires string environment values and valid keys")
+
+
 def validate(reg):
     if reg.get("schema") != REGISTRY_SCHEMA:
         raise ValueError("registry schema must be " + REGISTRY_SCHEMA)
     names = set()
     for svc in reg["services"]:
-        n = svc["name"]
-        if not n or len(n) > 48 or set(n) - NAME_OK or n in names:
+        n = svc.get("name")
+        if not isinstance(n, str) or not n or len(n) > 48 or set(n) - NAME_OK or n in names:
             raise ValueError("service names must be unique lowercase tokens: %r" % n)
         names.add(n)
         if not ({"systemd", "docker"} & set(svc["runtime"])):
             raise ValueError("%s: runtime needs systemd or docker" % n)
+        deps = svc.get("dependencies", [])
+        if not isinstance(deps, list) or any(not isinstance(dep, str) for dep in deps) or len(deps) != len(set(deps)):
+            raise ValueError("%s: dependencies must be unique service names" % n)
+        if "metrics_url" in svc and not valid_http_url(svc["metrics_url"]):
+            raise ValueError("%s: metrics_url requires an HTTP(S) URL without credentials" % n)
+        thresholds = svc.get("thresholds", {})
+        if not isinstance(thresholds, dict) or set(thresholds) - THRESHOLD_KEYS:
+            raise ValueError("%s: unknown service threshold" % n)
+        if any(not finite_nonnegative(value) or not value for value in thresholds.values()):
+            raise ValueError("%s: thresholds must be positive finite numbers" % n)
+        for timer in svc.get("timers", []):
+            if isinstance(timer, str):
+                continue
+            if not isinstance(timer, dict) or not isinstance(timer.get("unit"), str) or not timer["unit"]:
+                raise ValueError("%s: timer requires a unit name" % n)
+            if "first_result_due_at" in timer:
+                if not timer["unit"].endswith(".timer"):
+                    raise ValueError("%s: scheduled obligation requires a systemd timer" % n)
+                if deadline_timestamp(timer["first_result_due_at"]) is None:
+                    raise ValueError("%s: first_result_due_at requires timezone-aware ISO text or finite nonnegative Unix seconds" % n)
+                if timer.get("check_result", True) is not True:
+                    raise ValueError("%s: a scheduled deadline requires checking the result" % n)
+                if "target_unit" in timer and (not isinstance(timer["target_unit"], str) or not timer["target_unit"].endswith(".service")):
+                    raise ValueError("%s: target_unit must name a systemd service" % n)
+            elif "target_unit" in timer:
+                raise ValueError("%s: target_unit requires first_result_due_at" % n)
+            if "max_success_age_seconds" in timer:
+                age = timer["max_success_age_seconds"]
+                if not finite_nonnegative(age) or not age or "first_result_due_at" not in timer:
+                    raise ValueError("%s: max_success_age_seconds requires positive seconds and first_result_due_at" % n)
         hold = svc.get("hold")
         if hold is not None:
             if not isinstance(hold, dict) or any(not isinstance(hold.get(k), str) or not hold.get(k).strip()
                                                  for k in ("since", "reason", "ref", "recovery")):
                 raise ValueError("%s: a hold needs non-empty since, reason, ref and recovery" % n)
             parse_utc(hold["since"])
+    pins = reg.get("service_declarations", [])
+    if not isinstance(pins, list):
+        raise ValueError("service_declarations must be a list")
+    if pins:
+        pin_names, pin_paths = set(), set()
+        for pin in pins:
+            if not isinstance(pin, dict) or set(pin) != {"name", "path", "sha256"}:
+                raise ValueError("declaration pins need name, path and sha256")
+            name, path, digest = pin["name"], pin["path"], pin["sha256"]
+            if (not isinstance(name, str) or name in pin_names or not isinstance(path, str) or not os.path.isabs(path) or
+                    path in pin_paths or not isinstance(digest, str) or len(digest) != 64 or set(digest) - set("0123456789abcdef")):
+                raise ValueError("invalid or duplicate service declaration pin")
+            pin_names.add(name)
+            pin_paths.add(path)
+        if pin_names != names:
+            raise ValueError("declaration pins must cover every service exactly once")
+    for svc in reg["services"]:
+        deps = svc.get("dependencies", [])
+        if svc["name"] in deps or set(deps) - names:
+            raise ValueError("%s: dependencies must name other declared services" % svc["name"])
+        if pins:
+            validate_pinned_service(svc)
     for kind, entries in (reg.get("unsupervised") or {}).items():
         for e in entries:
             if not e.get("match") or not str(e.get("reason", "")).strip():
@@ -724,15 +1023,19 @@ def validate(reg):
 
 
 def write_atomic(path, doc):
-    d = os.path.dirname(path)
+    d = os.path.dirname(path) or "."
     fd, tmp = tempfile.mkstemp(dir=d, prefix=".estate-")
-    with os.fdopen(fd, "w") as fh:
-        json.dump(doc, fh, indent=1, sort_keys=True)
-        fh.write("\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, path)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(doc, fh, indent=1, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def main(argv=None):
@@ -742,6 +1045,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--registry", default="/etc/constellation-estate/estate.json")
     ap.add_argument("--output", default="/var/lib/constellation-estate/estate.json")
+    ap.add_argument("--services-dir", help="authored TOML directory for rendering the approved registry")
+    ap.add_argument("--declaration-root", help="absolute target directory for rendered declaration pins")
+    ap.add_argument("--render-registry", help="write approved registry JSON without acquiring observations")
     ap.add_argument("--timeout", type=int, default=60)
     ap.add_argument("--textfile-dir", help="node_exporter textfile collector directory for declared probes")
     ap.add_argument("--probe-timeout", type=float, default=3, help="deadline in seconds for each file probe")
@@ -750,25 +1056,45 @@ def main(argv=None):
     ap.add_argument("--print", action="store_true")
     ap.add_argument("--definitions-only", action="store_true", help="inspect only declared definition pins; no workload or coverage claim")
     a = ap.parse_args(argv)
+    if a.render_registry and (not a.services_dir or a.definitions_only):
+        ap.error("--render-registry requires --services-dir and cannot collect definitions")
+    if not a.render_registry and (a.services_dir or a.declaration_root):
+        ap.error("--services-dir and --declaration-root require --render-registry")
     with open(a.registry, "rb") as fh:
         registry_bytes = fh.read()
     reg = json.loads(registry_bytes)
+    if a.render_registry:
+        write_atomic(a.render_registry, derive_registry(reg, a.services_dir, a.declaration_root))
+        return 0
     validate(reg)
     started = time.time()
     if a.service_workers < 1 or a.service_workers > 16:
         raise ValueError("service-workers must be between 1 and 16")
     specs = probe_specs(reg)
-    if specs and not a.definitions_only:
-        if not a.textfile_dir or not os.path.isdir(a.textfile_dir):
-            raise ValueError("declared probes require an existing --textfile-dir")
-        if a.probe_timeout <= 0 or a.probe_slow_seconds <= 0:
-            raise ValueError("probe deadlines and schedule must be positive")
-        entries = collect_probes(specs, os.path.join(os.path.dirname(a.output), "probe-state.json"),
-                                 a.probe_timeout, a.probe_slow_seconds)
-        write_textfile(os.path.join(a.textfile_dir, "constellation-estate.prom"), render_probes(specs, entries))
-    elif a.textfile_dir and os.path.isdir(a.textfile_dir) and not a.definitions_only:
+    pins = {pin["name"]: pin for pin in reg.get("service_declarations", [])}
+    has_limits = any(svc.get("thresholds") for svc in reg["services"])
+    textfile_available = a.textfile_dir and os.path.isdir(a.textfile_dir)
+    probe_failures = {}
+    if not a.definitions_only and (specs or has_limits) and not textfile_available:
+        raise ValueError("declared probes and limits require an existing --textfile-dir")
+    if not a.definitions_only and (pins or specs) and (not math.isfinite(a.probe_timeout) or a.probe_timeout <= 0):
+        raise ValueError("probe deadline must be positive and finite")
+    if not a.definitions_only and textfile_available:
+        entries = {}
+        if specs:
+            if a.probe_slow_seconds <= 0:
+                raise ValueError("probe schedule must be positive")
+            entries = collect_probes(specs, os.path.join(os.path.dirname(a.output), "probe-state.json"),
+                                     a.probe_timeout, a.probe_slow_seconds)
+            for spec in specs:
+                service, kind, name, _, operation = spec
+                if not entries[probe_key(spec)].get("success"):
+                    probe_failures.setdefault(service, []).append(f"{kind} {name} {operation} probe unavailable")
+        text = render_probes(specs, entries)
+        if pins or has_limits:
+            text += render_service_limits(reg, started)
         # Removing the last declaration must remove its old metric series.
-        write_textfile(os.path.join(a.textfile_dir, "constellation-estate.prom"), render_probes([], {}))
+        write_textfile(os.path.join(a.textfile_dir, "constellation-estate.prom"), text)
     if a.definitions_only:
         defs = definitions(reg, a.timeout)
         if not defs:
@@ -789,9 +1115,20 @@ def main(argv=None):
     services = []
     # File metrics are already published above. A slow status producer cannot
     # keep unrelated service evaluations waiting behind it in registry order.
+    def evaluate_approved(svc):
+        name = svc["name"]
+        if name in pins:
+            return evaluate(svc, a.timeout, pin=pins[name], probe_failures=probe_failures.get(name, ()),
+                            probe_timeout=a.probe_timeout)
+        return evaluate(svc, a.timeout)
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=a.service_workers) as pool:
-        evaluated = list(pool.map(lambda svc: evaluate(svc, a.timeout), reg["services"]))
-    for s in evaluated:
+        evaluated = list(pool.map(evaluate_approved, reg["services"]))
+    current = {s["name"]: s for s in evaluated}
+    for declaration, s in zip(reg["services"], evaluated):
+        if declaration.get("dependencies"):
+            s["dependencies"] = [{"service": target, "verdict": current[target]["verdict"]}
+                                 for target in declaration["dependencies"]]
         prev = previous.get(s["name"])
         s["since"] = prev["since"] if prev and prev.get("verdict") == s["verdict"] and prev.get("since") else now_iso(started)
         services.append(s)

@@ -86,11 +86,99 @@ alert under a drifted definition set from one under the declared set. The
 shared vector `fixtures/vmalert-rules-runtime-v1.json` is consumed by
 `test_metric_alerts.py` and by the evaluator's tests.
 
-## External file probes (P1)
+## Authored service declarations
 
-The registry may add read-only file probes to a service entry. P2 will derive
-these entries from service declarations; this collector reads the additive JSON
-form today:
+Author one TOML file per service and render it into the estate registry before
+installation. Keep the approved registry in the versioned deployment inventory
+off-host. A missing declaration, runtime, collector or host leaves the intended
+service in that inventory. The approved registry also carries the service graph.
+Review a new render to retire a service and remove references to it.
+
+```toml
+name = "example"
+role = "scheduled report generator"
+runtime = { systemd = "example.service" }
+health_url = "http://127.0.0.1:8080/health"
+metrics_url = "http://127.0.0.1:8080/metrics"
+dependencies = ["database"]
+timers = [{ unit = "example-report.timer", target_unit = "example-report.service", first_result_due_at = "2026-12-14T12:00:00Z", max_success_age_seconds = 3600 }]
+probes = { outputs = [{ name = "report", path = "/var/lib/example/report.json" }], backups = [{ name = "daily", path = "/var/backups/example.sqlite" }] }
+thresholds = { output_age_seconds = 3600, backup_age_seconds = 172800 }
+```
+
+The `services.d/` directory in this example also contains `database.toml`.
+Each dependency must name another service in the same approved registry. The
+report includes the observations made in that same pass for direct dependencies
+(`dependencies[].service` and `dependencies[].verdict`). The dependent's verdict
+comes from its own observations. This keeps one target failure from creating
+additional service faults for every dependent.
+
+Use Python 3.11 or later to render. Host collection from rendered JSON runs on
+Python 3.10 or later. Rendering replaces the service list in `base.json` and
+leaves the site's other registry fields in place.
+
+```sh
+python3 constellation-estate-collect.py --registry base.json \
+  --services-dir ./services.d --declaration-root /etc/constellation/services.d \
+  --render-registry estate.json
+```
+
+Render reads only the authored input. Deploy the approved JSON and the matching
+declaration files together through the existing deployment procedure. Each pin
+records the target path and exact byte SHA-256. At collection time, `--registry`
+supplies all expected services even when the pinned files are missing or differ.
+The collector compares the files through bounded child processes. It reports
+`declaration.drift` for mismatched pins or unavailable declared runtime, status,
+metrics endpoints or probes. For authored runtimes the report distinguishes an
+absent runtime from unavailable runtime acquisition.
+
+`runtime` selects one systemd or Docker target. `health_url`, `status_command`
+and the existing `status` table are alternative ways to select the status
+source. An authored project's command status requires an explicit account via
+`status_user` or `status.user`, including in the full status table form. The
+collector resolves the UID and groups on the target. It rejects UID or group
+zero and runs the producer with the selected account's permissions. Operator
+deployment remains the authority for the declaration, command and pin. The
+optional `metrics_url` checks HTTP availability. Configure the metrics scraper
+separately to acquire application data from that endpoint.
+
+### Scheduled results
+
+Declare a `first_result_due_at` to observe successful completion separately from
+timer arming. Quote a timezone-aware ISO timestamp or supply Unix seconds. Set
+`max_success_age_seconds` to require ongoing completion within that age. An
+optional `target_unit` pins the observed timer-to-service binding. The collector
+uses systemd's `Result`, `ExecMainStatus` and `ExecMainExitTimestamp`. A timer
+that is armed with no observed completion is unknown before the first deadline
+and overdue at the deadline. A completed failure is degraded. A success older
+than the declared age is stale. An unavailable read, future timestamp or an
+active oneshot whose completion history systemd has cleared is unknown.
+The collector observes systemd's current activation snapshot. For durable
+progress across service or host restarts, export a separately recorded last
+success timestamp. Output existence and file mtime have their own probes.
+Existing timers without deadlines use the armed and result checks.
+
+### Limits and application progress
+
+The optional `thresholds` table accepts positive finite limits for
+`last_success_age_seconds`, `cursor_lag_seconds`, `output_age_seconds`,
+`store_bytes`, `wal_growth_bytes`, `backup_age_seconds` and
+`metrics_observation_age_seconds`. They are emitted as
+`service_<key>_limit{service="…"}` with the estate textfile. The collector emits
+`service_declaration_observed_timestamp_seconds{service="…"}` for the pass
+over the approved subject. This clock records the collector pass while the
+application may be absent or unproductive. The app's own observation time,
+last successful work time and cursor lag come from application metrics
+(`service_observation_timestamp_seconds`, `service_last_success_timestamp_seconds`
+and `service_cursor_lag_seconds`). Configure the site's reviewed alert rules to
+use the expected registry and distinguish absent, failed and stale acquisition.
+This keeps the expectation available even if the textfile or entire scrape is
+lost. Declaring a limit by itself adds no notification route.
+
+## External file probes
+
+TOML and legacy JSON service entries can declare read-only file probes. The
+equivalent JSON shape is:
 
 ```json
 "probes": {
@@ -126,7 +214,7 @@ stdout retains at most 1 MiB (4 KiB for a probe), while stderr
 retains its final 2 KiB; both pipes are drained throughout execution.
 
 `--textfile-dir` must name the existing node_exporter textfile directory when
-probes are declared. The service unit uses `/var/lib/prometheus/node-exporter`.
+probes or limits are declared. The service unit uses `/var/lib/prometheus/node-exporter`.
 The collector atomically replaces `constellation-estate.prom` there and stores
 the schedule cache as `probe-state.json` beside its estate JSON output. The
 collector discards malformed or future-dated cache entries and probes again. The
@@ -135,8 +223,10 @@ textfile exposes `service_filesystem_avail_bytes`,
 `service_store_wal_bytes`, `service_store_freelist_pages`,
 `service_store_page_size_bytes`, `service_store_age_seconds`,
 `service_output_age_seconds`, `service_backup_age_seconds`, and
-`service_backup_created_timestamp_seconds`. The backup timestamp is file mtime,
-not a verified creation or successful restore time. Measurement labels include
+`service_backup_created_timestamp_seconds`. The backup sample describes the
+mtime of the declared regular file. Verified backup creation, integrity and
+restore rehearsal need separate producer evidence. An output or backup mtime
+ahead of the probe clock makes that sample unavailable. Measurement labels include
 `service` and the appropriate `store`, `output`, or `backup` name.
 
 Every operation also emits `service_probe_success{service,<kind>,probe}`. A

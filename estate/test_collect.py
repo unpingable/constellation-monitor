@@ -1,5 +1,8 @@
 """Collector tests: declared contracts must be acquired, coverage includes timers and contracts."""
 import importlib.util, json, os, pathlib, sys, threading, time
+from types import SimpleNamespace
+
+import pytest
 
 HERE = pathlib.Path(__file__).parent
 spec = importlib.util.spec_from_file_location("collect", HERE / "constellation-estate-collect.py")
@@ -31,6 +34,181 @@ def fake_run(table):
                 return rc, out.encode(), ""
         raise AssertionError("unexpected argv: " + key)
     return run
+
+
+def test_approved_declaration_survives_loss_and_tracks_same_pass_dependencies(tmp_path, monkeypatch):
+    authored = tmp_path / "authored"
+    authored.mkdir()
+    installed = tmp_path / "installed"
+    installed.mkdir()
+    app = 'name="app"\nruntime={systemd="app.service"}\ndependencies=["db"]\n'
+    db = 'name="db"\nruntime={systemd="database.service"}\nthresholds={last_success_age_seconds=300}\n'
+    for directory in (authored, installed):
+        (directory / "10-app.toml").write_text(app)
+        (directory / "20-db.toml").write_text(db)
+    base = tmp_path / "base.json"
+    base.write_text(json.dumps({"schema": c.REGISTRY_SCHEMA, "site": "fixture", "services": []}))
+    registry = tmp_path / "approved.json"
+    monkeypatch.chdir(tmp_path)
+
+    def unavailable_at_render(*args, **kwargs):
+        raise AssertionError("render must acquire no target observations")
+
+    with monkeypatch.context() as render:
+        render.setattr(c, "run", unavailable_at_render)
+        args = ["--registry", str(base), "--services-dir", str(authored), "--declaration-root", str(installed),
+                "--render-registry", "approved.json"]
+        assert c.main(args) == 0
+        first = registry.read_bytes()
+        assert c.main(args) == 0
+        assert registry.read_bytes() == first
+    assert [pin["path"] for pin in json.loads(first)["service_declarations"]] == [
+        str(installed / "10-app.toml"), str(installed / "20-db.toml")]
+
+    monkeypatch.setattr(c, "coverage", lambda *args: [])
+    observed = {"systemctl show app.service": (0, "ActiveState=active\nSubState=running\n"),
+                "systemctl show database.service": (0, "ActiveState=active\nSubState=running\n")}
+    real_run = c.run
+
+    def run(argv, *args, **kwargs):
+        if argv[0] == "systemctl":
+            return fake_run(observed)(argv, *args, **kwargs)
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(c, "run", run)
+    report_path = tmp_path / "report.json"
+
+    def collect():
+        assert c.main(["--registry", str(registry), "--output", str(report_path), "--textfile-dir", str(tmp_path)]) == 0
+        assert registry.read_bytes() == first
+        return {svc["name"]: svc for svc in json.loads(report_path.read_text())["services"]}
+
+    initial = collect()
+    assert initial["app"]["dependencies"] == [{"service": "db", "verdict": "OK"}]
+    assert initial["db"]["verdict"] == "OK"
+
+    (installed / "20-db.toml").unlink()
+    observed["systemctl show database.service"] = (1, "LoadState=not-found\nActiveState=inactive\n")
+    absent = collect()
+    assert absent["db"]["runtime"]["target"] == "database.service"
+    assert absent["db"]["verdict"] == "DOWN"
+    assert absent["db"]["failing"] == ["declaration.drift"]
+    assert absent["app"]["verdict"] == "OK"
+    assert absent["app"]["dependencies"] == [{"service": "db", "verdict": "DOWN"}]
+    metrics = (tmp_path / "constellation-estate.prom").read_text()
+    assert 'service_last_success_age_seconds_limit{service="db"} 300\n' in metrics
+    assert 'service_declaration_observed_timestamp_seconds{service="db"}' in metrics
+    assert 'service_last_success_timestamp_seconds{' not in metrics
+
+    (installed / "20-db.toml").write_text(db.replace("database.service", "replacement.service"))
+    observed["systemctl show database.service"] = (1, "")
+    unavailable = collect()
+    assert unavailable["db"]["verdict"] == "UNKNOWN"
+    assert "differs from approved registry" in unavailable["db"]["concerns"][0]["reason"]
+    assert unavailable["app"]["dependencies"] == [{"service": "db", "verdict": "UNKNOWN"}]
+
+    (installed / "20-db.toml").write_text(db)
+    observed["systemctl show database.service"] = observed["systemctl show app.service"]
+    recovered = collect()
+    assert recovered["db"]["verdict"] == "OK"
+    assert recovered["app"]["dependencies"] == initial["app"]["dependencies"]
+
+    (authored / "20-db.toml").unlink()
+    (authored / "10-app.toml").write_text(app.split("dependencies=")[0])
+    (installed / "10-app.toml").write_bytes((authored / "10-app.toml").read_bytes())
+    first = registry.read_bytes()  # Collection has made no desired-state change.
+    assert c.main(args) == 0
+    assert registry.read_bytes() != first
+    first = registry.read_bytes()
+    assert "db" not in collect()
+    assert 'service_last_success_age_seconds_limit{service="db"}' not in (tmp_path / "constellation-estate.prom").read_text()
+
+
+def test_scheduled_obligation_fences_the_target_and_distinguishes_completion(monkeypatch):
+    timer = "systemctl show report.timer"
+    target = "systemctl show report.service"
+    armed = "ActiveState=active\nUnit=report.service\n"
+    waiting = "ActiveState=inactive\nResult=success\nExecMainStatus=0\nExecMainExitTimestamp="
+    observed = {timer: (0, armed), target: (0, waiting + "n/a\n")}
+    monkeypatch.setattr(c, "run", fake_run(observed))
+    due = c.deadline_timestamp("2026-10-20T12:00:00Z")
+    spec = {"unit": "report.timer", "target_unit": "report.service", "first_result_due_at": due,
+            "max_success_age_seconds": 20}
+
+    assert c.timer_concern(spec, 1, now=due - 1)["state"] == "UNKNOWN"
+    assert c.timer_concern(spec, 1, now=due)["state"] == "DEGRADED"
+    observed[target] = (0, waiting + "Tue 2026-10-20 12:00:00 UTC\n")
+    assert c.timer_concern(spec, 1, now=due - 1)["state"] == "UNKNOWN"
+    assert c.timer_concern(spec, 1, now=due + 20)["state"] == "PRESENT"
+    assert c.timer_concern(spec, 1, now=due + 21)["state"] == "STALE"
+    observed[target] = (0, "ActiveState=activating\nResult=success\nExecMainStatus=0\nExecMainExitTimestamp=n/a\n")
+    observed["systemctl show app.service"] = (0, "ActiveState=active\nSubState=running\n")
+    app = {"name": "app", "runtime": {"systemd": "app.service"}, "timers": [spec]}
+    pending = c.evaluate(app, 1)
+    assert pending["verdict"] == "UNKNOWN"
+    assert pending["concerns"][0]["id"] == "timer.report.timer"
+    observed[target] = (1, "")
+    assert c.evaluate(app, 1)["verdict"] == "UNKNOWN"
+    observed[target] = (0, "ActiveState=failed\nResult=timeout\nExecMainStatus=0\n")
+    assert c.evaluate(app, 1)["verdict"] == "DEGRADED"
+    observed[timer] = (0, "ActiveState=active\nUnit=unexpected.service\n")
+    assert "expected report.service" in c.timer_concern(spec, 1, now=due)["reason"]
+
+
+def test_authored_command_requires_unprivileged_target_account(tmp_path, monkeypatch):
+    instance = tmp_path / "demo.toml"
+    prefix = 'name="app"\nruntime={systemd="app.service"}\nstatus_command=["producer"]\n'
+    base = {"schema": c.REGISTRY_SCHEMA}
+    for assignment in ("", 'status_user="root"\n', 'status_user="00"\n'):
+        instance.write_text(prefix + assignment)
+        with pytest.raises(ValueError, match="non-root user"):
+            c.derive_registry(base, tmp_path)
+    instance.write_text(prefix + 'status_user="worker"\n')
+    spec = c.derive_registry(base, tmp_path)["services"][0]["status"]
+    calls = []
+
+    def run(argv, timeout, **kwargs):
+        calls.append((argv, kwargs))
+        return 0, b'{"schema":"project.ops.status/v1","concerns":[]}', ""
+
+    monkeypatch.setattr(c, "run", run)
+    monkeypatch.setattr(c.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=731, pw_gid=723, pw_name=name))
+    monkeypatch.setattr(c.os, "getgrouplist", lambda *_: [723, 716, 0])
+    with pytest.raises(ValueError, match="non-root UID and groups"):
+        c.project_status(spec, 1, pinned=True)
+    assert not calls
+    monkeypatch.setattr(c.os, "getgrouplist", lambda *_: [723, 716])
+    spec["environment"] = {"EXAMPLE": "worker data"}
+    assert c.project_status(spec, 1, pinned=True) == ([], None)
+    assert calls == [(["/usr/bin/setpriv", "--no-new-privs", "--reuid", "731", "--regid", "723", "--groups", "723,716",
+                       "--", "/usr/bin/env", "--", "EXAMPLE=worker data", "producer"], {"user": None, "cwd": None, "env": None})]
+
+
+def test_named_backup_samples_keep_missing_and_future_artifacts_unavailable(tmp_path):
+    paths = {name: tmp_path / (name + ".sqlite") for name in ("valid", "future", "missing")}
+    paths["valid"].write_bytes(b"closed backup artifact")
+    paths["future"].write_bytes(b"different closed backup artifact")
+    now = time.time()
+    os.utime(paths["valid"], (now - 300, now - 300))
+    os.utime(paths["future"], (now + 300, now + 300))
+    reg = {"services": [{"name": "app", "thresholds": {"backup_age_seconds": 450},
+                         "probes": {"backups": [{"name": name, "path": str(path)} for name, path in paths.items()]}}]}
+    specs = c.probe_specs(reg)
+    entries = c.collect_probes(specs, str(tmp_path / "state.json"), 3)
+    metrics = c.render_probes(specs, entries) + c.render_service_limits(reg, now)
+    assert 'service_backup_age_seconds_limit{service="app"} 450\n' in metrics
+    assert 'service_backup_age_seconds{service="app",backup="valid"} ' in metrics
+    for unavailable in ("future", "missing"):
+        assert ('service_probe_success{service="app",backup="%s",probe="backup_mtime"} 0\n' % unavailable) in metrics
+        assert ('service_backup_age_seconds{service="app",backup="%s"}' % unavailable) not in metrics
+
+
+@pytest.mark.parametrize("invalid", ["2026-10-20", "2026-10-20T12:00:00", "Tue 2026-10-20 12:00:00 UTC", float("inf"), True])
+def test_authored_deadline_rejects_nonportable_and_nonfinite_values(invalid):
+    assert c.deadline_timestamp("2026-10-20T14:00:00+02:00") == c.deadline_timestamp("2026-10-20T12:00:00Z")
+    with pytest.raises(ValueError, match="timezone-aware ISO"):
+        c.validate({"schema": c.REGISTRY_SCHEMA, "services": [{"name": "app", "runtime": {"systemd": "app.service"},
+                    "timers": [{"unit": "report.timer", "first_result_due_at": invalid}]}]})
 
 
 def test_parse_concerns_reads_required_ids(tmp_path):
