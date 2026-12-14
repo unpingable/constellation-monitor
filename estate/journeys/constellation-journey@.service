@@ -4,9 +4,10 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 -I %h/.local/lib/constellation/constellation-journey.py --instance %i --config %h/.config/constellation/journeys/%i.json --textfile %h/.local/state/constellation/textfile/journey-%i.prom
+ExecStart=/usr/bin/python3 -I %h/.local/lib/constellation/constellation-journey.py --instance %i --config %h/.config/constellation/journeys/%i.json --credential-file %h/.config/constellation/journey-credentials/%i.bearer --textfile %h/.local/state/constellation/textfile/journey-%i.prom
 TimeoutStartSec=35s
 TimeoutStopSec=3s
 MemoryMax=128M
+LimitCORE=0
 NoNewPrivileges=true
 UMask=0022

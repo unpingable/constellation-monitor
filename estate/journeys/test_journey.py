@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import ssl
 import subprocess
 import sys
 import threading
@@ -54,10 +55,12 @@ def board_result(**changes):
 
 
 @contextmanager
-def server(routes):
+def server(routes, *, tls=None, observe=None):
     class FixtureHandler(BaseHTTPRequestHandler):
         def get(self):
             payload = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if observe is not None:
+                observe(self)
             route = routes[(self.command, self.path)]
             status, media, body, headers = route(payload) if callable(route) else route
             self.send_response(status)
@@ -79,10 +82,13 @@ def server(routes):
         host = ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
     except PermissionError:
         pytest.skip("fixture needs permission to create a loopback socket")
+    if tls is not None:
+        host.socket = tls.wrap_socket(host.socket, server_side=True)
     worker = threading.Thread(target=host.serve_forever, daemon=True, kwargs={"poll_interval": 0.01})
     worker.start()
     try:
-        yield f"http://127.0.0.1:{host.server_port}"
+        scheme = "https" if tls is not None else "http"
+        yield f"{scheme}://127.0.0.1:{host.server_port}"
     finally:
         host.shutdown()
         host.server_close()
@@ -91,6 +97,19 @@ def server(routes):
 
 def json_response(data):
     return 200, "application/json", json.dumps(data).encode(), {}
+
+
+@pytest.fixture
+def verified_tls(tmp_path, monkeypatch):
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", str(key), "-out", str(cert), "-days", "1",
+                    "-subj", "/CN=journey-fixture", "-addext", "subjectAltName=IP:127.0.0.1"],
+                   check=True, capture_output=True, timeout=10)
+    monkeypatch.setenv("SSL_CERT_FILE", str(cert))
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert, key)
+    return tls
 
 
 @pytest.mark.parametrize("change", [
@@ -105,6 +124,10 @@ def json_response(data):
     {"steps": [{"id": "duplicate", "path": "/"}] * 2},
     {"steps": [{"id": "status", "path": "/", "status": True}]},
     {"steps": [{"id": "bad-pointer", "path": "/", "json_equals": {"/a~x": 1}}]},
+    {"authentication": "bearer"},
+    {"origin": "https://example.invalid", "authentication": {"token": "INLINE_SENTINEL"}},
+    {"origin": "https://example.invalid", "authentication": "basic"},
+    {"origin": "https://example.invalid", "authentication": None},
     {"max_body_bytes": True},
     {"deadline_seconds": float("inf")},
 ])
@@ -114,7 +137,7 @@ def test_refuses_invalid_declarations_without_acquisition(tmp_path, change):
     result = cli(config, "--check-config")
     assert result.returncode == 2
     assert "invalid_or_unreadable_definition" in result.stderr
-    assert "DELETE" not in result.stderr and "remote.invalid" not in result.stderr
+    assert all(value not in result.stderr for value in ("DELETE", "remote.invalid", "INLINE_SENTINEL"))
 
 
 def test_sanitized_counters_bound_to_definition(tmp_path):
@@ -230,6 +253,138 @@ def test_timeout_authentication_and_limited_response(tmp_path):
             config, _ = definition(tmp_path, declared() | {"origin": origin, "steps": steps, "deadline_seconds": deadline})
             result = cli(config, "--textfile", str(metrics))
             assert result.returncode == 1 and f"request: {outcome} " in result.stdout
+
+
+def test_authenticated_read_fault_missing_and_rotated_recovery(tmp_path, verified_tls):
+    token, next_token = "FIXTURE_ONLY.Bearer", "FIXTURE_ONLY.Rotated"
+    response = {"scope": "read", "private": token}
+    accepted = token
+    received = []
+
+    def observe(request):
+        received.append(request.headers.get("Authorization") == f"Bearer {accepted}")
+
+    def read_only(_):
+        if received[-1]:
+            return json_response(response)
+        return 401, "text/plain", token.encode(), {}
+
+    routes = {("GET", "/private"): read_only}
+    credential, metrics = tmp_path / "private.bearer", tmp_path / "journey-fixture.prom"
+    steps = [{"id": "protected", "path": "/private", "json_equals": {"/scope": "read"}}]
+    outputs = []
+
+    def run():
+        output = cli(config, "--credential-file", str(credential), "--textfile", str(metrics))
+        outputs.extend([output.stdout, output.stderr, metrics.read_text()])
+        return output
+
+    with server(routes, tls=verified_tls, observe=observe) as origin:
+        config, spec = definition(tmp_path, declared(authentication="bearer") | {"origin": origin, "steps": steps})
+        assert cli(config, "--check-config").returncode == 0
+        credential.write_text(token + "\n")
+        credential.chmod(0o400)
+        assert run().returncode == 0 and received == [True]
+        success = journey.history(metrics, spec, time.time())
+
+        accepted = next_token
+        rejected = run()
+        assert rejected.returncode == 1 and "http_access_refused" in rejected.stdout
+        assert received == [True, False]
+        credential.unlink()
+        missing = run()
+        assert missing.returncode == 1 and "credential_unavailable" in missing.stdout
+        assert received == [True, False]
+        fault = journey.history(metrics, spec, time.time())
+        assert fault["success"] == success["success"] and fault["failures"] == 2
+        assert fault["last_attempt"] > success["last_attempt"]
+        assert 'step="overall",outcome="authentication_failure"} 1' in metrics.read_text()
+        assert 'step="protected",outcome="skipped"} 1' in metrics.read_text()
+
+        replacement = tmp_path / "replacement"
+        replacement.write_text(next_token)
+        replacement.chmod(0o600)
+        replacement.replace(credential)
+        assert run().returncode == 0 and received == [True, False, True]
+        recovered = journey.history(metrics, spec, time.time())
+        assert recovered["failures"] == 0 and recovered["success"]["overall"] > success["last_attempt"]
+        assert recovered["first_attempt"] == success["first_attempt"]
+    assert not any(value in "".join(outputs) for value in (token, next_token, str(credential), "/private"))
+
+
+def test_inadmissible_creds_and_hold_never_contact_server(tmp_path, verified_tls):
+    paths = []
+    metrics = tmp_path / "journey-fixture.prom"
+    private = tmp_path / "file"
+    private.write_bytes(b"FIXTURE_ONLY")
+    private.chmod(0o600)
+    link = tmp_path / "link"
+    link.symlink_to(private)
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo, 0o600)
+    group_readable = tmp_path / "readable"
+    group_readable.write_bytes(b"FIXTURE_ONLY")
+    group_readable.chmod(0o640)
+    multiline, huge = tmp_path / "multiline", tmp_path / "huge"
+    for path, data in ((multiline, b"FIXTURE_ONLY\r\nsecond-line"), (huge, b"x" * 4097)):
+        path.write_bytes(data)
+        path.chmod(0o600)
+
+    routes = {("GET", "/"): json_response({})}
+    with server(routes, tls=verified_tls, observe=lambda request: paths.append(request.path)) as origin:
+        config, _ = definition(tmp_path, declared(authentication="bearer") | {
+            "origin": origin, "steps": [{"id": "protected", "path": "/"}]})
+        for credential in (None, link, fifo, tmp_path, group_readable, multiline, huge):
+            option = [] if credential is None else ["--credential-file", str(credential)]
+            result = cli(config, *option, "--textfile", str(metrics))
+            assert result.returncode == 1 and "credential_unavailable" in result.stdout
+            assert 'step="overall",outcome="authentication_failure"} 1' in metrics.read_text()
+        doc = json.loads(config.read_text())
+        config, _ = definition(tmp_path, doc | {"held": True})
+        result = cli(config, "--textfile", str(metrics))
+        assert result.returncode == 0 and "declared_hold" in result.stdout
+    assert not paths
+
+
+def test_authenticated_verified_tls_and_redirects(tmp_path, verified_tls, monkeypatch):
+    token, credential = "FIXTURE_ONLY.Redirect", tmp_path / "cred"
+    credential.write_text(token)
+    credential.chmod(0o600)
+    metrics = tmp_path / "journey-fixture.prom"
+    redirected, received = [], []
+    keylog = tmp_path / "tls-secrets"
+    monkeypatch.setenv("SSLKEYLOGFILE", str(keylog))
+
+    def observe(request):
+        received.append((request.path, request.headers.get("Authorization") == f"Bearer {token}",
+                         request.headers.get("Cookie") is None))
+
+    with server({("GET", "/elsewhere"): json_response({})}, tls=verified_tls,
+                observe=lambda request: redirected.append(request.path)) as destination:
+        routes = {
+            ("GET", "/start"): (302, "text/plain", b"", {"Location": destination + "/elsewhere",
+                                                       "Set-Cookie": "fixture=private"}),
+            ("GET", "/explicit"): json_response({"scope": "read"}),
+        }
+        with server(routes, tls=verified_tls, observe=observe) as origin:
+            steps = [{"id": "redirect", "path": "/start", "status": 302},
+                     {"id": "explicit", "path": "/explicit", "json_equals": {"/scope": "read"}}]
+            spec = declared(authentication="bearer") | {"origin": origin, "steps": steps}
+            config, _ = definition(tmp_path, spec)
+            mode = ["--credential-file", str(credential), "--textfile", str(metrics)]
+            assert cli(config, *mode).returncode == 0
+            config, _ = definition(tmp_path, spec | {"origin": origin.replace("127.0.0.1", "localhost")})
+            wrong_name = cli(config, *mode)
+            assert wrong_name.returncode == 1 and "transport_failure" in wrong_name.stdout
+            empty = tmp_path / "untrusted"
+            empty.mkdir()
+            monkeypatch.setenv("SSL_CERT_FILE", str(empty / "absent.pem"))
+            monkeypatch.setenv("SSL_CERT_DIR", str(empty))
+            config, _ = definition(tmp_path, spec)
+            untrusted = cli(config, *mode)
+            assert untrusted.returncode == 1 and "transport_failure" in untrusted.stdout
+    assert received == [("/start", True, True), ("/explicit", True, True)]
+    assert not redirected and not keylog.exists()
 
 
 def test_workbench_fixed_query_serves_empty_valid_result_then_semantic_failure(tmp_path):

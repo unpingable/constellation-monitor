@@ -15,6 +15,8 @@ import os
 from pathlib import Path
 import re
 import signal
+import ssl
+import stat
 import sys
 from tempfile import NamedTemporaryFile
 import time
@@ -26,7 +28,9 @@ STEP_PATH = re.compile(r"/(?!/)[!-~]*", re.ASCII)
 POINTER = re.compile(r"(?:/(?:[^~/]|~[01])*)*")
 MAX_BYTES = 1 << 20
 MAX_CONFIG = 16 << 10
+MAX_CREDENTIAL = 4096
 MAX_STEPS = 8
+BEARER_TOKEN = re.compile(rb"[A-Za-z0-9._~+/-]+=*")
 OUTCOMES = ("success", "feature_failure", "timeout", "transport_failure",
             "authentication_failure", "runner_failure", "skipped")
 DATA_STATES = ("current", "stale", "unknown", "unavailable", "unconfigured", "not_checked")
@@ -46,6 +50,7 @@ class Definition:
     deadline: float
     max_body_bytes: int
     held: bool
+    bearer: bool
     steps: list[dict]
     digest: str
 
@@ -140,7 +145,7 @@ def definition(path, instance):
         raise ValueError("configuration exceeds byte budget")
     value = read_json(raw)
     fields = ("schema", "journey", "service", "vantage", "origin", "deadline_seconds", "max_body_bytes", "steps")
-    closed_object(value, (*fields, "held"), fields)
+    closed_object(value, (*fields, "held", "authentication"), fields)
     if value["schema"] != "constellation.journey/v1" or value["journey"] != instance:
         raise ValueError("unexpected journey schema or identity")
     if not all(is_token(value[key]) for key in ("journey", "service", "vantage")):
@@ -151,6 +156,9 @@ def definition(path, instance):
     origin = urlsplit(host)
     if not origin.hostname or origin.port == 0:
         raise ValueError("invalid journey origin hostname or port")
+    bearer = "authentication" in value
+    if bearer and (value["authentication"] != "bearer" or origin.scheme != "https"):
+        raise ValueError("bearer authentication requires an HTTPS origin")
     deadline, cap, held = value["deadline_seconds"], value["max_body_bytes"], value.get("held", False)
     if not between(deadline, 0.1, 30) or type(cap) is not int or not 1 <= cap <= MAX_BYTES or type(held) is not bool:
         raise ValueError("invalid request budget or hold setting")
@@ -163,7 +171,24 @@ def definition(path, instance):
         raise ValueError("duplicate journey step identity")
     # Compare exact settings and ignore whitespace or object field reordering.
     digest = hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
-    return Definition(instance, value["service"], value["vantage"], origin, deadline, cap, held, steps, digest)
+    return Definition(instance, value["service"], value["vantage"], origin, deadline, cap, held, bearer, steps, digest)
+
+
+def read_bearer(path):
+    if path is None:
+        raise ValueError("credential file is required")
+    # Check the opened file. A symlink or FIFO must not redirect or block
+    # acquisition, and an atomic replacement will be read on the next attempt.
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        metadata = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
+                or stat.S_IMODE(metadata.st_mode) not in (0o400, 0o600)):
+            raise ValueError("credential file ownership or mode")
+        raw = stream.read(MAX_CREDENTIAL + 1)
+    token = raw.removesuffix(b"\n")
+    if len(raw) > MAX_CREDENTIAL or not BEARER_TOKEN.fullmatch(token):
+        raise ValueError("credential file format")
+    return b"Bearer " + token
 
 
 def pointer(document, target):
@@ -233,7 +258,7 @@ def request_timeout(*_):
     raise TimeoutError("journey request deadline")
 
 
-def request(spec, step, timeout):
+def request(spec, step, timeout, authorization):
     workbench = step.get("kind") == "workbench_query"
     expect_json = workbench or "json_equals" in step or "freshness" in step
     expect_html = "html_ids" in step
@@ -241,13 +266,22 @@ def request(spec, step, timeout):
     headers = {"Accept": accept, "User-Agent": "ConstellationJourney/1"}
     if workbench:
         headers["Content-Type"] = "application/json"
+    if authorization is not None:
+        headers["Authorization"] = authorization
     origin = spec.origin
     connector = HTTPSConnection if origin.scheme == "https" else HTTPConnection
     # The socket timeout handles individual operations. The real-time alarm also
     # bounds a peer that dribbles bytes and a blocking resolver.
     signal.setitimer(signal.ITIMER_REAL, timeout)
     try:
-        with closing(connector(origin.hostname, origin.port, timeout=timeout)) as client:
+        options = {}
+        if authorization is not None:
+            # Use normal trust and hostname validation without TLS key logging.
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.load_default_certs()
+            context.set_alpn_protocols(["http/1.1"])
+            options["context"] = context
+        with closing(connector(origin.hostname, origin.port, timeout=timeout, **options)) as client:
             if workbench:
                 client.request("POST", WORKBENCH_PATH, body=WORKBENCH_QUERY, headers=headers)
             else:
@@ -294,11 +328,23 @@ def request(spec, step, timeout):
         raise SemanticFailure("invalid_response_structure") from error
 
 
-def attempt(spec, acquire=request):
+def attempt(spec, credential_file=None):
     started = time.monotonic()
     results = {}
     if spec.held:
         return {step: Result("skipped", detail="declared_hold") for step in ("overall", *(s["id"] for s in spec.steps))}
+    authorization = None
+    if spec.bearer:
+        signal.setitimer(signal.ITIMER_REAL, spec.deadline)
+        try:
+            authorization = read_bearer(credential_file)
+        except (OSError, ValueError):
+            results = {step["id"]: Result("skipped", detail="credential_unavailable") for step in spec.steps}
+            results["overall"] = Result("authentication_failure", time.monotonic() - started,
+                                        detail="credential_unavailable")
+            return results
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
     for step in spec.steps:
         began = time.monotonic()
         remaining = spec.deadline - (began - started)
@@ -307,7 +353,7 @@ def attempt(spec, acquire=request):
             continue
         state, age = "not_checked", None
         try:
-            outcome, state, age, detail = acquire(spec, step, remaining)
+            outcome, state, age, detail = request(spec, step, remaining, authorization)
         except SemanticFailure as error:
             outcome, detail = "feature_failure", str(error)
         except TimeoutError:
@@ -391,6 +437,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--instance", required=True, help="stable identity matching the declaration")
     parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--credential-file", type=Path, help="owner-only bearer token file for authenticated journeys")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--textfile", type=Path, help="existing node_exporter directory and journey-INSTANCE.prom filename")
     mode.add_argument("--check-config", action="store_true", help="validate without contacting the service")
@@ -412,7 +459,7 @@ def main(argv=None):
         # cannot race with a later attempt and overwrite its history.
         with args.textfile.with_suffix(".lock").open("a", encoding="utf-8") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            results = attempt(spec)
+            results = attempt(spec, args.credential_file)
             publish(args.textfile, spec, results, time.time())
     except BlockingIOError:
         print("journey: runner_failure (another_attempt_running)", file=sys.stderr)

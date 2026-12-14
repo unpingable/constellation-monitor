@@ -9,7 +9,7 @@ serve old data. Each condition is visible independently.
 ## Declare a journey
 
 Start with [the Workbench example](workbench.example.json) or declare a GET
-for each step of another service's anonymous, read-only path. Give the
+for each step of another service's read-only path. Give the
 journey, service, vantage and steps stable lowercase tokens of up to 63
 characters. `overall` is reserved. The instance must match the journey
 identity. Use the client path operators actually use. Choose a host allowed to
@@ -20,8 +20,8 @@ The origin is a plain HTTP or HTTPS authority with an optional port. HTTPS
 uses the host's standard certificate verification. Set explicit HTTP only
 for a client path whose service owner permits it. The worker makes at most
 eight requests per attempt, in declaration order, with one overall deadline
-of 0.1 to 30 seconds and a per-response limit of 1 byte to 1 MiB. Requests
-carry no authentication state. Redirects are observed without following them.
+of 0.1 to 30 seconds and a per-response limit of 1 byte to 1 MiB. The default
+is anonymous. Redirects are observed without following them.
 Every GET step has a fixed origin-relative `path`. Its expected `status`
 defaults to 200. For a redirect, set the status and the exact origin-relative
 `location` when the destination is part of the promise. Declare a separate
@@ -54,6 +54,57 @@ on `/api/incidents/CONTROLLED_ID` and require
 negative results. Workbench's private monitoring issue also covers browser
 persistence, which this HTTP check leaves to the application test.
 
+## Authenticate a read-only journey
+
+For a service that already accepts HTTP Bearer credentials, add
+`"authentication": "bearer"` to the top-level journey declaration. Set
+`origin` to the service's verified HTTPS authority. Declare a protected GET
+and assert the response contract of the read-only account. A status check
+alone cannot prove that the server enforced authentication. The fixed
+Workbench query still sends only its built-in read-only request.
+
+Use a dedicated service credential scoped to the intended audience and read
+operations. The runner reads the file once per attempt and supplies the
+token only in the Authorization header of the configured origin's explicit
+requests. Responses cannot select a new origin or cause another request.
+This check requires an existing token. Interactive login, browser cookies,
+JavaScript and workspace persistence remain application test concerns.
+[Bearer header contract](https://www.rfc-editor.org/rfc/rfc6750#section-2.1)
+
+The installed service reads
+`$HOME/.config/constellation/journey-credentials/$identity.bearer`. Prepare
+that file before starting the service. It must be a regular file owned by
+the runner account, with mode 0400 or 0600. Use the raw ASCII bearer token
+with an optional final LF and a maximum file size of 4096 bytes. Keep the
+file in an operator-controlled directory and outside the journey definition,
+release, and textfile tree. A mounted file at the service path works if it
+meets the same conditions. For an explicit local invocation, pass its path as
+`--credential-file` with the normal `python3 -I` invocation. The account that
+runs the journey can read the token, including its other processes.
+
+To install or atomically rotate an approved token from an existing private
+file, run as the account that owns the journey. Set `credential_source` to
+that file path and `identity` to the declared journey token.
+
+```sh
+: "${credential_source:?Set the authorized private token file path}"
+: "${identity:?Set the journey identity from the JSON}"
+credentials="$HOME/.config/constellation/journey-credentials"
+install -d -m 0700 "$credentials" || exit 1
+staged=$(mktemp "$credentials/.$identity.XXXXXX") || exit 1
+if ! cat -- "$credential_source" >"$staged" || ! mv -fT -- "$staged" "$credentials/$identity.bearer"; then
+  rm -f -- "$staged"
+  exit 1
+fi
+```
+
+A missing, unreadable or inadmissible credential publishes a fresh overall
+`authentication_failure` with `credential_unavailable` in the journal. No
+request is made in that attempt. A rejection by the server reports
+`http_access_refused`. Check for the next real success after rotating the
+token. Rotation at the same file path preserves the journey's history.
+`--check-config` validates the declaration without opening the credential.
+
 ## Run with the existing textfile scraper
 
 The user timer uses the existing five-minute cadence, with persistent catch-up
@@ -65,8 +116,9 @@ textfile directory on the selected vantage.
 
 Run these commands from the verified site release root or the approved
 Monitor source checkout. Prepare a config in `config` and set `identity` to
-its stable journey token. Verify that the scraper on this vantage already
-reads `$HOME/.local/state/constellation/textfile`.
+its stable journey token. For a bearer journey, provision the private file
+with the preceding procedure before starting it. Verify that the scraper on
+this vantage already reads `$HOME/.local/state/constellation/textfile`.
 
 ```sh
 : "${config:?Set the journey JSON path}"
@@ -92,7 +144,9 @@ VictoriaMetrics after the next scrape. Then confirm that a scheduled run
 advances the actual last-attempt timestamp. A manual run alone only witnesses
 manual execution. For approved rollback, restore the earlier definition and
 rule revisions, or disable the timer and stop the service before retiring its
-own `.prom`, `.lock`, and config. Leave shared scraper state alone.
+own `.prom`, `.lock`, and config. For a retired authenticated journey,
+remove its private file and revoke its now-unused credential through the
+service's normal credential owner. Leave shared scraper state alone.
 
 ## Observe and alert
 
@@ -154,6 +208,8 @@ python3 -m pytest -q estate
 ```
 
 The HTTP fixtures bind loopback and skip when the environment denies sockets.
+The authenticated fixtures use `openssl` to generate a temporary loopback
+certificate and verify it with the runner's normal TLS checks.
 To test the real Workbench handler, set `WORKBENCH_SOURCE` to a reviewed
 Workbench checkout with Explore, including the retained incident fixture.
 The cross-component test exercises the workspace, query and incident pivot,
