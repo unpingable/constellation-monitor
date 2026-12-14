@@ -63,14 +63,18 @@ thresholds consistent. The user manager needs to remain active while the
 operator is logged out. Use the existing node_exporter user's state and
 textfile directory on the selected vantage.
 
-From the approved Monitor source checkout, prepare a config in `config` and
-set `identity` to its stable journey token. Verify that the scraper on this
-vantage already reads `$HOME/.local/state/constellation/textfile`.
+Run these commands from the verified site release root or the approved
+Monitor source checkout. Prepare a config in `config` and set `identity` to
+its stable journey token. Verify that the scraper on this vantage already
+reads `$HOME/.local/state/constellation/textfile`.
 
 ```sh
 : "${config:?Set the journey JSON path}"
 : "${identity:?Set the journey identity from the JSON}"
 source_dir=estate/journeys
+if [ -d artifacts/journeys ]; then
+  source_dir=artifacts/journeys
+fi
 install -d "$HOME/.local/lib/constellation" "$HOME/.config/constellation/journeys" "$HOME/.config/systemd/user"
 install -m 0644 "$source_dir/constellation-journey.py" "$HOME/.local/lib/constellation/"
 install -m 0644 "$source_dir"/constellation-journey@.{service,timer} "$HOME/.config/systemd/user/"
