@@ -1,12 +1,15 @@
 //! Generic repository concern discovery and bounded producer acquisition.
 //! Monitor validates correspondence; it does not decide proposition truth.
 
+use rustix::io::ioctl_fionbio;
+use rustix::process::{Pid, Signal, kill_process_group};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
@@ -409,27 +412,40 @@ fn repository_revision_context(repository: &Path) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn read_limited<R: Read + Send + 'static>(
-    mut reader: R,
+enum PipeRead {
+    Eof,
+    Pending,
+    Data,
+}
+
+/// Read at most one chunk so a busy pipe cannot starve the other pipe or
+/// prevent checking the deadline. Both descriptors are nonblocking.
+fn read_limited(
+    reader: &mut impl Read,
+    kept: &mut Vec<u8>,
     limit: usize,
-    exceeded: Arc<AtomicBool>,
-) -> thread::JoinHandle<io::Result<Vec<u8>>> {
-    thread::spawn(move || {
-        let mut kept = Vec::new();
-        let mut buffer = [0_u8; 8192];
-        loop {
-            let read = reader.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
+) -> Result<PipeRead, String> {
+    let mut buffer = [0_u8; 8192];
+    match reader.read(&mut buffer) {
+        Ok(0) => Ok(PipeRead::Eof),
+        Ok(n) => {
             let remaining = limit.saturating_sub(kept.len());
-            kept.extend_from_slice(&buffer[..read.min(remaining)]);
-            if read > remaining {
-                exceeded.store(true, Ordering::SeqCst);
+            kept.extend_from_slice(&buffer[..n.min(remaining)]);
+            if n > remaining {
+                return Err("OUTPUT_LIMIT_EXCEEDED".into());
             }
+            Ok(PipeRead::Data)
         }
-        Ok(kept)
-    })
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(PipeRead::Pending)
+        }
+        Err(e) => Err(format!("PRODUCER_READ_FAILED:{e}")),
+    }
 }
 
 struct ProcessCapture {
@@ -448,6 +464,7 @@ fn run_producer(
     let mut command = Command::new(&binding.argv[0]);
     command
         .args(&binding.argv[1..])
+        .process_group(0)
         .current_dir(repository)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -466,61 +483,81 @@ fn run_producer(
             };
         }
     };
-    let exceeded = Arc::new(AtomicBool::new(false));
-    let stdout = read_limited(
-        child.stdout.take().expect("piped stdout"),
-        limits.output_limit_bytes,
-        Arc::clone(&exceeded),
-    );
-    let stderr = read_limited(
-        child.stderr.take().expect("piped stderr"),
-        limits.output_limit_bytes,
-        Arc::clone(&exceeded),
-    );
     let started = Instant::now();
-    let (disposition, status) = loop {
+    let mut out = child.stdout.take().expect("piped stdout");
+    let mut err = child.stderr.take().expect("piped stderr");
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let limit = limits.output_limit_bytes;
+    let nonblocking = ioctl_fionbio(&out, true).and_then(|()| ioctl_fionbio(&err, true));
+    let mut read_pipes = || -> Result<_, String> {
+        nonblocking.map_err(|e| format!("PRODUCER_READ_FAILED:{e}"))?;
+        let a = read_limited(&mut out, &mut stdout, limit)?;
+        let b = read_limited(&mut err, &mut stderr, limit)?;
+        Ok((a, b))
+    };
+    let failure = loop {
         if cancelled.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            break ("PRODUCER_CANCELLED".to_owned(), child.wait().ok());
-        }
-        if exceeded.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            break ("OUTPUT_LIMIT_EXCEEDED".to_owned(), child.wait().ok());
+            break "PRODUCER_CANCELLED".into();
         }
         if started.elapsed() >= limits.timeout {
-            let _ = child.kill();
-            break ("PRODUCER_TIMEOUT".to_owned(), child.wait().ok());
+            break "PRODUCER_TIMEOUT".into();
+        }
+        match read_pipes() {
+            Err(reason) => break reason,
+            // Leave the leader waitable until both EOFs. Even if it has
+            // exited, its PID cannot be reused before we signal the group.
+            Ok((PipeRead::Eof, PipeRead::Eof)) => match child.try_wait() {
+                Ok(Some(status)) => {
+                    return ProcessCapture {
+                        disposition: if status.success() {
+                            "PROCESS_SUCCEEDED"
+                        } else {
+                            "PRODUCER_EXIT_NONZERO"
+                        }
+                        .into(),
+                        exit_code: status.code(),
+                        stdout,
+                        stderr,
+                    };
+                }
+                Ok(None) => {}
+                Err(error) => break format!("PRODUCER_WAIT_FAILED:{error}"),
+            },
+            Ok((PipeRead::Data, _) | (_, PipeRead::Data)) => continue,
+            Ok(_) => {}
+        }
+        thread::sleep(
+            Duration::from_millis(5).min(limits.timeout.saturating_sub(started.elapsed())),
+        );
+    };
+
+    if kill_process_group(Pid::from_child(&child), Signal::KILL).is_err() {
+        let _ = child.kill();
+    }
+    // An escaped descendant may retain a pipe even after group termination.
+    // Bound both draining and reaping. No reader can outlive this call.
+    let drain = Instant::now();
+    let exit_code = loop {
+        if drain.elapsed() >= Duration::from_millis(100) {
+            // A child stuck in the kernel can take longer to exit after SIGKILL.
+            thread::spawn(move || child.wait());
+            break None;
+        }
+        if matches!(read_pipes(), Ok((PipeRead::Data, _) | (_, PipeRead::Data))) {
+            continue;
         }
         match child.try_wait() {
-            Ok(Some(status)) => {
-                break (
-                    (if status.success() {
-                        "PROCESS_SUCCEEDED"
-                    } else {
-                        "PRODUCER_EXIT_NONZERO"
-                    })
-                    .to_owned(),
-                    Some(status),
-                );
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
-            Err(error) => {
-                let _ = child.kill();
-                break (format!("PRODUCER_WAIT_FAILED:{error}"), child.wait().ok());
-            }
+            Ok(Some(status)) => break status.code(),
+            Ok(None) => thread::sleep(Duration::from_millis(1)),
+            Err(_) => break None,
         }
     };
     ProcessCapture {
-        disposition,
-        exit_code: status.and_then(|s| s.code()),
-        stdout: stdout
-            .join()
-            .unwrap_or_else(|_| Ok(vec![]))
-            .unwrap_or_default(),
-        stderr: stderr
-            .join()
-            .unwrap_or_else(|_| Ok(vec![]))
-            .unwrap_or_default(),
+        disposition: failure,
+        exit_code,
+        stdout,
+        stderr,
     }
 }
 

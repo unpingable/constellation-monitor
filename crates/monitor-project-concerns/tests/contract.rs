@@ -347,6 +347,87 @@ fn producer_failures_have_deterministic_acquisition_dispositions() {
 }
 
 #[test]
+fn timeout_includes_descendants_holding_the_producer_pipes() {
+    let temp = Temp::new();
+    let repo = write_project(&temp.path, "inherited", "", None);
+    fs::write(
+        repo.join(".ops/observation.toml"),
+        r#"schema = "project.observation-binding/v1"
+producer = "inherited.status"
+output_schema = "project.ops.status/v1"
+kind = "exec/v1"
+argv = ["sh", "-c", "sleep 60 & exit 0"]
+"#,
+    )
+    .unwrap();
+    let start = std::time::Instant::now();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_monitor-concerns"))
+        .arg("collect")
+        .arg(&repo)
+        .arg("--trusted-root")
+        .arg(&temp.path)
+        .args(["--allow-exec", "--json", "--timeout-ms", "50"])
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(2), "collect took {elapsed:?}");
+    assert_eq!(output.status.code(), Some(3));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["acquisition"]["disposition"], "PRODUCER_TIMEOUT");
+    assert_eq!(
+        report["concerns"][0]["monitor_state"],
+        "MISSING_REQUIRED_OBSERVATION"
+    );
+}
+
+#[test]
+fn output_limit_kills_the_group_even_after_the_leader_exits() {
+    let temp = Temp::new();
+    let repo = write_project(
+        &temp.path,
+        "group",
+        r#"import os, time
+if os.fork() == 0:
+    os.write(2, b'x' * 1025)
+    time.sleep(1)
+    open('late-effect', 'w').close()
+"#,
+        None,
+    );
+    let mut bound = limits();
+    bound.output_limit_bytes = 1024;
+    let report = collect(&repo, &temp.path, true, bound).unwrap();
+    assert_eq!(report.acquisition.disposition, "OUTPUT_LIMIT_EXCEEDED");
+    assert_eq!(report.acquisition.stderr_bytes, 1024);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(!repo.join("late-effect").exists());
+}
+
+#[test]
+fn escaped_stderr_writer_cannot_extend_the_drain() {
+    let temp = Temp::new();
+    let repo = write_project(
+        &temp.path,
+        "escaped",
+        r#"import os, time
+if os.fork() == 0:
+    os.setsid()
+    os.close(1)
+    os.write(2, b'ready')
+    time.sleep(3)
+"#,
+        None,
+    );
+    let mut bound = limits();
+    bound.timeout = Duration::from_millis(500);
+    let start = std::time::Instant::now();
+    let report = collect(&repo, &temp.path, true, bound).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(report.acquisition.disposition, "PRODUCER_TIMEOUT");
+    assert_eq!(report.acquisition.stderr_bytes, 5);
+}
+
+#[test]
 fn absent_executable_is_reported_without_becoming_observation_success() {
     let temp = Temp::new();
     let repo = write_project(&temp.path, "absent", "", None);
