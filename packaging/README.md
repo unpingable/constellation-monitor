@@ -37,12 +37,14 @@ qualification. `QUAL_INPUT_DIR` remains optional and must contain results from
 the actual check commands; this change does not fabricate or relabel them.
 
 `packaging/build-jammy-deb.sh COMMIT VERSION BUILD_ID WORK_DIR` is the
-checked-in jammy recipe for the whole package: it vendors once, then builds
+checked-in Jammy recipe for the whole package. It fetches the locked
+dependencies once into the build’s Cargo home, then builds
 with the stamps above, runs `host-posture-qualify.sh` for the qualification
 inputs and assembles the `.deb` offline, and writes a build record. Build
 release packages from a commit on this repository's `dev/operator-beta`. The
 binaries embed the Cargo home path, so packages built outside this recipe
-reproduce its stamps but not its bytes.
+reproduce its stamps but not its bytes. Keep the pinned NQ Git checkout
+intact for its workspace-level protocol fixtures and profile source digest.
 
 The qualification recipe runs a positive build identity check with all eight
 release declarations supplied. It builds the negative control with those eight

@@ -17,7 +17,7 @@
 # Stamps follow the production recipe (cartography
 # architecture/beta-observability/testbed/build.sh): source tree digest =
 # sha256 of `git archive COMMIT`, lock digest = sha256 of Cargo.lock.
-# Dependencies are vendored once with network access; compilation, the
+# Dependencies are fetched once with network access. Compilation, the
 # qualification checks (packaging/host-posture-qualify.sh) and assembly then
 # run with --network=none. The builder image is
 # constellation-packager:1.94.0-v1 (Ubuntu 22.04, Rust 1.94.0).
@@ -39,7 +39,7 @@ repo=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")/.." rev-parse --show-toplevel)
 commit=$(git -C "$repo" rev-parse --verify "${commit_arg}^{commit}")
 mkdir -p -- "$work"; work=$(cd -- "$work" && pwd -P)
 src=$work/src-$commit out=$work/out/$version
-rm -rf -- "$src" "$out"; mkdir -p -- "$src" "$out" "$src/.cargo" "$src/.cargo-home"
+rm -rf -- "$src" "$out"; mkdir -p -- "$src" "$out" "$src/.cargo-home"
 git -C "$repo" archive --format=tar "$commit" | tar -x -C "$src"
 tree=$(git -C "$repo" archive --format=tar "$commit" | sha256sum | cut -d' ' -f1)
 lock=$(git -C "$repo" show "$commit:Cargo.lock" | sha256sum | cut -d' ' -f1)
@@ -51,7 +51,10 @@ run() {
         --userns=keep-id -u "$(id -u):$(id -g)" -v "$src":/work -w /work \
         -e HOME=/tmp -e CARGO_HOME=/work/.cargo-home -e CARGO_BUILD_JOBS="$jobs" "$@"
 }
-run host "$image" cargo vendor --locked vendor > "$src/.cargo/config.toml"
+# Keep the pinned NQ workspace intact. Its protocol crate includes sibling
+# fixtures and its profile build hashes the workspace manifests and sources.
+# Per-crate vendoring loses those inputs.
+run host "$image" cargo fetch --locked
 run none -e MONITOR_SOURCE_COMMIT="$commit" -e MONITOR_BUILD_IDENTITY="$build_id" -e SOURCE_DATE_EPOCH="$epoch" \
     -e CONSTELLATION_HOST_POSTURE_SOURCE_REPOSITORY=constellation-monitor \
     -e CONSTELLATION_HOST_POSTURE_SOURCE_COMMIT="$commit" \
