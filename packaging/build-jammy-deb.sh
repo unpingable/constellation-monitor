@@ -64,16 +64,16 @@ run none -e MONITOR_SOURCE_COMMIT="$commit" -e MONITOR_BUILD_IDENTITY="$build_id
 set -e
 export CONSTELLATION_HOST_POSTURE_TOOLCHAIN_IDENTITY="$(rustc --version)"
 rustc --version; cargo --version
-cargo build --locked --offline --release -p constellation-host-posture -p constellation-status-projection --bins
-cargo build --locked --offline --release --bin pulse-nq-load-support
-sha256sum target/release/constellation-host-posture target/release/constellation-status target/release/pulse-nq-load-support
+# The qualifier builds all four helpers together and freezes the selected bytes.
 CARGO_NET_OFFLINE=true packaging/host-posture-qualify.sh /work /work/target/release/constellation-host-posture /work/qual "$COMMIT" \
   > /work/qual.log 2>&1 || { tail -40 /work/qual.log; exit 1; }
 tail -n 3 /work/qual.log
-QUAL_INPUT_DIR=/work/qual packaging/build-deb.sh "$VERSION" amd64 target/release dist
+QUAL_INPUT_DIR=/work/qual packaging/build-deb.sh "$VERSION" amd64 /work/qual/frozen-bin dist
 ' > "$out/build.log" 2>&1 || { tail -n 30 "$out/build.log" >&2; exit 1; }
 cp -- "$src"/dist/*.deb "$src"/dist/*.build-identity.json "$out/"
-cp -r -- "$src/qual" "$src/qual.log" "$out/"
+mkdir "$out/qual"
+cp -r -- "$src"/qual/{run,production-input,frozen-bin,frozen-cohort.json,results.json,hostile-corpus.json} "$out/qual/"
+cp -- "$src/qual.log" "$out/"
 deb=$out/constellation-host-posture_${version}_amd64.deb
 python3 - "$deb" "$commit" "$version" "$build_id" "$image" "$image_id" "$tree" "$lock" "$epoch" \
     > "$out/BUILD-RECORD.json" <<'PY'
