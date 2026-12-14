@@ -10,6 +10,11 @@ module.loader.exec_module(monitor)
 NOW = monitor.clock('2026-12-14T10:45:00Z')
 
 
+def test_offset_and_nanosecond_clock_parse_with_jammy_datetime():
+    assert monitor.iso(monitor.clock('2026-12-14T05:45:00.532949933-05:00')) == '2026-12-14T10:45:00.532949Z'
+    assert monitor.iso(NOW) == '2026-12-14T10:45:00Z'
+
+
 def row(state, age=0, quality='CURRENT', **details):
     return {'quality': quality, **monitor.observation(state, NOW - timedelta(seconds=age), **details)}
 

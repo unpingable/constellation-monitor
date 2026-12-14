@@ -17,7 +17,7 @@ UTC = timezone.utc
 UNKNOWN = "UNKNOWN"
 AXES = ("execution", "completion", "publication", "consumption", "dependency")
 FINDINGS = (
-    "BOARD_DISAGREES", "PROVIDER_FAILURE", "RESULT_UNPROVEN", "CONSUMER_REFUSED",
+    "BOARD_DISAGREES", "WORK_FAILED", "PROVIDER_FAILURE", "RESULT_UNPROVEN", "CONSUMER_REFUSED",
     "PUBLICATION_MISSING", "ACTION_OVERDUE", "OWNER_UNKNOWN", "IDENTITY_MISMATCH",
     "ABANDONED_SUSPECTED", "PROGRESS_STALE", "OBSERVATION_STALE",
     "SLOT_OVERRUN", "STORAGE_HEADROOM",
@@ -37,13 +37,17 @@ STATE_VALUES = {
 SOURCE_NAMES = set(AXES) | {"board", "progress", "handback", "auxiliary"}
 MAX_BYTES = 32 * 1024 * 1024
 EXIT_TIME = re.compile(r"([A-Za-z]{3} [A-Za-z]{3} +\d+) (\d{1,2}):(\d{2}:\d{2}) (AM|PM) UTC (\d{4})")
+TIMESTAMP = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})")
 
 
 def clock(value):
-    value = datetime.fromisoformat(value)
-    if value.utcoffset() is None:
+    match = TIMESTAMP.fullmatch(value)
+    if not match:
         raise ValueError("a timestamp must include an explicit UTC offset")
-    return value.astimezone(UTC)
+    whole, fraction, offset = match.groups()
+    fraction = (fraction or "").ljust(6, "0")[:6]
+    offset = "+00:00" if offset == "Z" else offset
+    return datetime.fromisoformat(f"{whole}.{fraction}{offset}").astimezone(UTC)
 
 
 def iso(value):
@@ -434,6 +438,8 @@ def evaluate(spec, records, now):
         add("IDENTITY_MISMATCH", ["execution"])
     if completion["state"] in {"PROVIDER_FAILURE", "RESULT_UNPROVEN"}:
         add(completion["state"], ["completion"])
+    if completion["state"] == "FAILED":
+        add("WORK_FAILED", ["completion"])
     if completion["state"] == "COMPLETED" and spec.get("require_result"):
         result = records.get("auxiliary", absent)
         if result["state"] == "MISSING" or result.get("size") == 0:
@@ -541,7 +547,7 @@ def check(manifest, configuration, directory, now, replay, *, acquire_sources=Tr
 
 
 FINDING_INPUTS = {
-    "BOARD_DISAGREES": ("board", "completion"), "PROVIDER_FAILURE": ("completion",),
+    "BOARD_DISAGREES": ("board", "completion"), "WORK_FAILED": ("completion",), "PROVIDER_FAILURE": ("completion",),
     "RESULT_UNPROVEN": ("completion", "auxiliary"), "CONSUMER_REFUSED": ("consumption",),
     "PUBLICATION_MISSING": ("completion", "publication"), "ACTION_OVERDUE": ("dependency",),
     "OWNER_UNKNOWN": ("dependency",), "IDENTITY_MISMATCH": ("execution",),
