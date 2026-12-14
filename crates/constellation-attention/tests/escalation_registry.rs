@@ -135,3 +135,23 @@ fn export_refuses_configuration_extra_arguments_and_unknown_commands() {
         assert!(!output.stderr.is_empty(), "{arguments:?}: {output:?}");
     }
 }
+
+#[test]
+fn page_anchor_vector_matches_compiled_registry() {
+    let output = cli(&["escalation-registry"]);
+    assert!(output.status.success());
+    let mut export: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    export["anchors"].as_array_mut().unwrap().retain(|anchor| {
+        anchor["response_classes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|class| class == "page")
+    });
+    let vector = format!("{}\n", serde_json::to_string_pretty(&export).unwrap());
+    let path = "conformance/nq-page-anchors.json";
+    if std::env::var_os("UPDATE_PAGE_ANCHORS").is_some() {
+        std::fs::write(path, &vector).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), vector);
+}

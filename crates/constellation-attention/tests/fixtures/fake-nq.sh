@@ -2,7 +2,8 @@
 # Fake `nq` for tests: records each notification command and answers like
 # NQ 0.2.1 (`notification_id`, `delivery_state`). Exact resubmission of the
 # same event to the same route returns the existing record, as NQ does.
-# Controls in $FAKE_NQ_DIR: `next_state` (accepted|failed|unknown),
+# Controls in $FAKE_NQ_DIR: `next_state` (accepted|failed|refused|pending|unknown),
+# `lost_reply` (exit without JSON after retaining a submission),
 # `crash` (kill the caller before NQ retains anything, once), `crash_after`
 # (retain, then kill the caller before it hears the answer, once),
 # `command_error` (exit 1 before custody). `deliver-local` answers like
@@ -106,6 +107,7 @@ case "$sub" in
     $nopage && touch "$dir/records/nopage-$id"
     echo "$id $state" > "$record"
     echo "submit $route $event $id $state new" >> "$dir/calls.log"
+    if [ -e "$dir/lost_reply" ]; then exit 0; fi
     if $crash_after; then kill -9 "$PPID"; sleep 2; exit 1; fi
     printf '{"delivery_state":"%s","notification_id":"%s"}\n' "$state" "$id"
     ;;

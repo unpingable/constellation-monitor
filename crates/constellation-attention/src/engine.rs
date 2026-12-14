@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::condition::ConditionKey;
 use crate::config::{Config, EffectiveRule};
+use crate::delivery::{self, Retry};
 use crate::digest::{LONG_OPEN_SECONDS, PersistentIncident};
 use crate::inputs::{
     self, ADMISSION_KINDS, Context, INPUT_CAUSES, InputReport, InputStatus, Observation, Observed,
@@ -19,8 +20,8 @@ use crate::inputs::{
 use crate::intent::{self, Action, INTENT_V1, INTENT_V2, IntentInput, ResolveReason};
 use crate::nq;
 use crate::registry::{
-    Class, NOTICE_RETRY_SECONDS, PAGE_RESEND_SECONDS, REGISTRY_VERSION, RESEND_INTERVAL_SECONDS,
-    RESOLVE_CONFIRM_SECONDS, ResponseClass, UNKNOWN_GAP_SECONDS,
+    Class, NOTICE_RETRY_SECONDS, REGISTRY_VERSION, RESOLVE_CONFIRM_SECONDS, ResponseClass,
+    UNKNOWN_GAP_SECONDS,
 };
 use crate::remediation::{self, PageDecision};
 use crate::state::{ConditionState, LastIntent, State};
@@ -120,7 +121,9 @@ pub fn step(
             let first_seen = *condition.first_seen.get_or_insert(now);
             condition.last_seen = Some(now);
             condition.clear_since = None;
-            if !condition.active && now - first_seen > persistence_seconds {
+            if !condition.active
+                && (persistence_seconds == 0 || now - first_seen > persistence_seconds)
+            {
                 condition.active = true;
                 condition.transition_at = Some(now);
                 return Some(Action::Trigger);
@@ -171,6 +174,84 @@ pub fn step(
     None
 }
 
+/// Count definite short recoveries before step clears the service's first_seen.
+/// The ordinary lifecycle owns notification, suspension and confirmed resolution.
+fn observe_flaps(
+    config: &Config,
+    rules: &[EffectiveRule],
+    state: &mut State,
+    observed: &mut BTreeMap<String, Observed>,
+    now: i64,
+) {
+    const LIMIT: usize = 3;
+    const WINDOW: i64 = 600;
+    const RULE: &str = "service-flapping";
+    let enabled = rule_for(rules, RULE).is_some_and(|r| r.enabled);
+    for condition in state.conditions.values_mut() {
+        condition.short_recoveries.retain(|at| {
+            enabled && config.inputs.nq_status.is_some() && now.saturating_sub(*at) < WINDOW
+        });
+    }
+    if !enabled {
+        return;
+    }
+    let mut flaps = Vec::new();
+    for (id, source) in observed
+        .iter()
+        .filter(|(_, item)| item.rule == "service-down")
+    {
+        let mut key = source.key.clone();
+        key.rule = RULE.into();
+        let suspended = config
+            .suspensions
+            .iter()
+            .any(|s| s.covers(&source.key) || s.covers(&key));
+        let tracked = state.conditions.contains_key(&key.id());
+        let times = if let Some(condition) = state.conditions.get_mut(id) {
+            let times = &mut condition.short_recoveries;
+            if !suspended
+                && source.observation == Observation::Clear
+                && !condition.active
+                && condition
+                    .first_seen
+                    .is_some_and(|start| now.saturating_sub(start) < WINDOW)
+            {
+                times.push(now);
+                if times.len() > LIMIT {
+                    times.remove(0);
+                }
+            }
+            times.as_slice()
+        } else {
+            &[]
+        };
+        if times.is_empty() && !tracked {
+            continue;
+        }
+        let observation = if suspended || source.observation == Observation::Unknown {
+            Observation::Unknown
+        } else if times.len() >= LIMIT {
+            Observation::Present
+        } else {
+            Observation::Clear
+        };
+        flaps.push(Observed {
+            key,
+            rule: RULE,
+            input_label: source.input_label.clone(),
+            observation,
+            reference: json!({"short_recoveries": times, "window_seconds": WINDOW}),
+            note: format!(
+                "{} recent short recoveries (count capped at {LIMIT})",
+                times.len()
+            ),
+        });
+    }
+    for flap in flaps {
+        observed.insert(flap.key.id(), flap);
+    }
+}
+
 /// Whether a retained intent still needs work, ignoring the resend interval.
 /// Returns the operation and whether it waits for the interval.
 fn follow_up(
@@ -187,15 +268,18 @@ fn follow_up(
         return None;
     }
     match (last.outcome.as_str(), &last.notification_id) {
-        // Written, maybe submitted, never answered, or refused by the nq
-        // command before custody: NQ retains nothing, so the same bytes go
-        // again on the next pass. NQ answers an exact repeat idempotently.
-        ("unknown" | "command_error", None) => Some((Operation::SubmitAgain, false)),
+        // A saved plan interrupted before the command result is distinct
+        // from an actual unknown answer or timeout, even without an NQ id.
+        ("unknown", None) if last.awaiting_result => Some((Operation::SubmitAgain, false)),
+        ("command_error", None) => Some((Operation::SubmitAgain, false)),
         ("accepted", _) => None,
         // A deliberate refusal (no network) is final until network is enabled.
         (_, Some(_)) if !config.routes.delivers(&last.schema) => None,
-        // PagerDuty: NQ allows resubmitting the newest failed/unknown/refused/pending record.
-        (_, Some(_)) if last.schema == INTENT_V2 => Some((Operation::Resubmit, true)),
+        // Retained pending/unknown attempts belong to NQ reconciliation.
+        // Even PagerDuty deduplication cannot justify a fresh dispatch.
+        ("failed" | "refused", Some(_)) if last.schema == INTENT_V2 => {
+            Some((Operation::Resubmit, true))
+        }
         // Slack/Discord/local inbox: a new event only after a definite
         // non-delivery, never over an uncertain attempt.
         ("failed" | "refused", Some(_)) => Some((Operation::Submit, true)),
@@ -452,6 +536,7 @@ fn evaluate_locked(
             );
         }
     }
+    observe_flaps(config, &rules, &mut state, &mut observed, now);
     // An open condition that a current input no longer reports has not been
     // observed to recover. Hold it, and report the input as not current so
     // `evaluator-input-unavailable` tells the operator.
@@ -569,6 +654,7 @@ fn evaluate_locked(
                 rule_version: crate::registry::rule(item.rule).map_or(0, |rule| rule.version),
                 input_label: item.input_label.clone(),
                 first_seen: None,
+                short_recoveries: Vec::new(),
                 last_seen: None,
                 clear_since: None,
                 unknown_since: None,
@@ -893,8 +979,10 @@ fn evaluate_locked(
                     schema: schema.into(),
                     notification_id: None,
                     outcome: "unknown".into(),
+                    awaiting_result: true,
                     network: config.routes.delivers(schema),
                     at: now,
+                    retry: Retry::default(),
                     intent_file: file,
                 },
             ));
@@ -913,14 +1001,14 @@ fn evaluate_locked(
             if previous.action != Action::Trigger.as_str() {
                 continue;
             }
-            if previous.notification_id.is_none() {
+            if previous.notification_id.is_none()
+                && (previous.awaiting_result || previous.outcome == "command_error")
+            {
                 // A resolve never replaces a trigger NQ did not retain: the
                 // trigger goes first in this pass.
                 condition.pending_trigger.insert(role, previous);
-            } else if previous.outcome != "accepted"
-                && (previous.outcome != "refused" || previous.network)
-            {
-                // Retained but never accepted: the destination may never
+            } else if delivery::unresolved(&previous.outcome, previous.network) {
+                // Never confirmed accepted: the destination may never
                 // have opened the incident this resolve closes.
                 superseded.push(json!({
                     "condition_id": id,
@@ -951,11 +1039,10 @@ fn evaluate_locked(
             let Some((operation, waits)) = follow_up(last, &snapshot, config) else {
                 continue;
             };
-            let interval = match operation {
-                Operation::Resubmit => PAGE_RESEND_SECONDS,
-                _ => RESEND_INTERVAL_SECONDS,
-            };
-            if waits && now - last.at < interval {
+            if waits
+                && now.saturating_sub(last.at)
+                    < last.retry.delay(&last.stable_event_id, &last.route)
+            {
                 continue;
             }
             if operation == Operation::SubmitAgain
@@ -986,7 +1073,7 @@ fn evaluate_locked(
             // route on every retry. Render it again as a page under a new
             // event id and submit it, so a page open across the upgrade is
             // delivered.
-            let legacy_page = (last.schema == INTENT_V2)
+            let legacy_page = (last.schema == INTENT_V2 && last.outcome != "unknown")
                 .then(|| {
                     read_bounded(
                         &state_dir.join("intents").join(&last.intent_file),
@@ -1083,7 +1170,10 @@ fn evaluate_locked(
                     write_atomic(&intents_dir.join(&last.intent_file), &bytes)?;
                 }
             }
+            last.retry
+                .advance(last.at, operation != Operation::SubmitAgain);
             last.outcome = "unknown".into();
+            last.awaiting_result = true;
             last.network = config.routes.delivers(&last.schema);
             last.at = now;
             plan.push(Planned {
@@ -1173,6 +1263,7 @@ fn evaluate_locked(
                 }
                 _ => nq::submit(config, &intents_dir.join(&last.intent_file), &last.route),
             };
+            last.awaiting_result = false;
             last.outcome.clone_from(&result.outcome);
             last.at = now;
             if result.notification_id.is_some() {
@@ -1205,8 +1296,7 @@ fn evaluate_locked(
         }
         // A refusal of a submission made without --enable-network is the
         // configured qualification mode, not a delivery failure.
-        let deliberate_refusal = outcome == "refused" && !last.network;
-        if !options.dry_run && outcome != "accepted" && !deliberate_refusal {
+        if !options.dry_run && delivery::unresolved(&outcome, last.network) {
             delivery_problem = true;
         }
         if let Some(error) = &error {
@@ -1237,10 +1327,11 @@ fn evaluate_locked(
         state.conditions.retain(|_, condition| {
             condition.active
                 || condition.first_seen.is_some()
-                || condition
-                    .last_intent
-                    .values()
-                    .any(|last| follow_up(last, condition, config).is_some())
+                || !condition.short_recoveries.is_empty()
+                || condition.last_intent.values().any(|last| {
+                    delivery::unresolved(&last.outcome, last.network)
+                        || follow_up(last, condition, config).is_some()
+                })
                 || !condition.pending_trigger.is_empty()
         });
         state.updated_at = now;
@@ -1250,7 +1341,7 @@ fn evaluate_locked(
 
     // Deliveries still not accepted (other than deliberate refusals) keep the
     // pass visible until a resend succeeds or the condition is forgotten.
-    let unresolved: Vec<Value> = if options.dry_run {
+    let mut unresolved: Vec<Value> = if options.dry_run {
         Vec::new()
     } else {
         state
@@ -1260,26 +1351,26 @@ fn evaluate_locked(
                 condition
                     .last_intent
                     .iter()
-                    .filter_map(move |(role, last)| {
-                        let deliberate = last.outcome == "refused" && !last.network;
-                        (last.outcome != "accepted" && !deliberate).then(|| {
-                            json!({
-                                "condition_id": id,
-                                "route_role": role,
-                                "stable_event_id": last.stable_event_id,
-                                "outcome": last.outcome,
-                                "notification_id": last.notification_id,
-                                "attempted_at": format_seconds(last.at),
-                            })
+                    .filter(|(_, last)| delivery::unresolved(&last.outcome, last.network))
+                    .map(move |(role, last)| {
+                        json!({
+                            "condition_id": id,
+                            "route_role": role,
+                            "route": last.route,
+                            "action": last.action,
+                            "since": last.retry.since.unwrap_or(last.at),
+                            "stable_event_id": last.stable_event_id,
+                            "outcome": last.outcome,
+                            "notification_id": last.notification_id,
+                            "attempted_at": format_seconds(last.at),
                         })
                     })
             })
             .collect()
     };
-    delivery_problem |= !unresolved.is_empty();
     // After the state is saved: a failed digest never holds a transition back.
-    let digest_attempt = if options.dry_run {
-        None
+    let (digest_attempt, digest_failure) = if options.dry_run {
+        (None, None)
     } else {
         crate::digest::send_if_due(
             config,
@@ -1291,9 +1382,27 @@ fn evaluate_locked(
             now,
         )?
     };
-    if let Some(attempt) = &digest_attempt {
-        delivery_problem |= !attempt["settled"].as_bool().unwrap_or(false);
+    if let Some(entry) = digest_failure {
+        unresolved.push(entry);
     }
+    delivery_problem |= !unresolved.is_empty();
+    // Crow consumes unresolved_deliveries independently of the failing route.
+    // Never feed the escalation back into this evaluator's NQ submission plan.
+    let delivery_failures: Vec<Value> = unresolved
+        .iter()
+        .filter_map(|entry| {
+            let since = entry["since"].as_i64()?;
+            if entry["outcome"] != "unknown"
+                && now.saturating_sub(since) < config.delivery_failure_seconds
+            {
+                return None;
+            }
+            let mut failure = entry.clone();
+            failure["rule"] = json!("delivery-failure");
+            failure["site"] = json!(config.site);
+            Some(failure)
+        })
+        .collect();
     // A rejected definition leaves its input `ok` but is still an input
     // problem: the pass exits 3, and the report tells the two apart (status
     // `ok`, cause `rejected`, `rejected_rules`).
@@ -1340,6 +1449,7 @@ fn evaluate_locked(
         "intents": intent_reports,
         "suppressed_notifications": {"count": suppressed.len(), "entries": suppressed},
         "unresolved_deliveries": unresolved,
+        "delivery_failures": delivery_failures,
         "dropped_triggers": dropped_triggers,
         "exit_code": exit_code,
         "exit_class": exit_class,

@@ -30,6 +30,9 @@ pub struct Config {
     pub state_path: PathBuf,
     #[serde(default = "default_command_timeout")]
     pub command_timeout_seconds: u64,
+    /// Age at which an unresolved delivery is escalated outside NQ.
+    #[serde(default = "default_delivery_failure_seconds")]
+    pub delivery_failure_seconds: i64,
     #[serde(default)]
     pub runbooks: Runbooks,
     pub nq: NqProgram,
@@ -127,6 +130,10 @@ pub struct RemediationTarget {
 
 const fn default_window() -> i64 {
     crate::remediation::DEFAULT_WINDOW_SECONDS
+}
+
+const fn default_delivery_failure_seconds() -> i64 {
+    120
 }
 
 const fn default_command_timeout() -> u64 {
@@ -485,6 +492,7 @@ impl Config {
                 );
             }
         }
+        age("delivery_failure_seconds", self.delivery_failure_seconds)?;
         if let Some(digest) = &self.digest {
             digest.offset_seconds()?;
         }
@@ -699,7 +707,11 @@ impl Config {
                 let value = self.rules.get(rule.id).cloned().unwrap_or_default();
                 EffectiveRule {
                     rule,
-                    enabled: rule.disabled.is_none() && value.enabled.unwrap_or(true),
+                    enabled: rule.disabled.is_none()
+                        && value.enabled.unwrap_or(true)
+                        && (rule.id != "service-flapping"
+                            || self.rules.get("service-down").and_then(|r| r.enabled)
+                                != Some(false)),
                     class: value.class.unwrap_or(rule.default_class),
                     threshold_seconds: value
                         .threshold_seconds

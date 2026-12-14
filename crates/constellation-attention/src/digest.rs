@@ -9,10 +9,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::{Config, EffectiveRule};
+use crate::delivery::{self, Retry};
 use crate::inputs::{InputReport, InputStatus, Observation};
 use crate::intent::{self, ATTENTION_POLICY_ID, INTENT_V1};
 use crate::nq;
-use crate::registry::{Class, RESEND_INTERVAL_SECONDS};
+use crate::registry::Class;
 use crate::state::State;
 use crate::util::{format_seconds, read_bounded, truncate, write_atomic};
 
@@ -47,11 +48,15 @@ pub struct Record {
     pub outcome: String,
     pub network: bool,
     pub notification_id: Option<String>,
+    #[serde(default)]
+    pub retry: Retry,
+    #[serde(default)]
+    pub route: String,
 }
 
 impl Record {
     fn settled(&self) -> bool {
-        self.outcome == "accepted" || (self.outcome == "refused" && !self.network)
+        !delivery::unresolved(&self.outcome, self.network)
     }
 }
 
@@ -67,7 +72,13 @@ pub fn due(offset_seconds: i64, record: Option<&Record>, now: i64) -> bool {
     }
     match record {
         Some(record) if record.day == day(now) => {
-            !record.settled() && now - record.at >= RESEND_INTERVAL_SECONDS
+            !record.settled()
+                && matches!(
+                    record.outcome.as_str(),
+                    "failed" | "refused" | "command_error"
+                )
+                && now.saturating_sub(record.at)
+                    >= record.retry.delay(&record.stable_event_id, &record.route)
         }
         _ => true,
     }
@@ -256,8 +267,7 @@ fn summary(
     text
 }
 
-/// Send the digest when due. Returns the attempt for the pass report, or
-/// `None` when the digest is not configured or not due.
+/// Return this pass's digest attempt and the latest unresolved digest, if any.
 pub(crate) fn send_if_due(
     config: &Config,
     state: &State,
@@ -266,15 +276,20 @@ pub(crate) fn send_if_due(
     persistent_incidents: &[PersistentIncident],
     policy_digest: &str,
     now: i64,
-) -> Result<Option<Value>, String> {
+) -> Result<(Option<Value>, Option<Value>), String> {
     let Some(settings) = &config.digest else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let state_dir = config.state_dir();
     let record_path = state_dir.join(RECORD_FILE);
-    let record = read_record(&record_path);
+    let record: Option<Record> = if record_path.try_exists().map_err(|e| e.to_string())? {
+        let bytes = read_bounded(&record_path, 64 * 1024)?;
+        Some(serde_json::from_slice(&bytes).map_err(|e| format!("invalid digest record: {e}"))?)
+    } else {
+        None
+    };
     if !due(settings.offset_seconds()?, record.as_ref(), now) {
-        return Ok(None);
+        return Ok((None, record.as_ref().and_then(|r| unresolved(config, r))));
     }
     let stable_event_id = format!("{}-attention-digest-{now}", config.site);
     let inspection_reference = config.runbooks.monitor_url.as_ref().map_or_else(
@@ -299,37 +314,64 @@ pub(crate) fn send_if_due(
     });
     let intent_path = state_dir.join(INTENT_FILE);
     write_atomic(&intent_path, &intent::canonical(&body)?)?;
+    let mut retry = Retry::default();
+    if let Some(previous) = record.filter(|record| record.day == day(now)) {
+        retry = previous.retry;
+        retry.advance(previous.at, true);
+    }
+    // A crash after dispatch must not generate another digest for this day.
+    let mut record = Record {
+        day: day(now),
+        at: now,
+        stable_event_id: stable_event_id.clone(),
+        outcome: "unknown".into(),
+        network: config.routes.delivers(INTENT_V1),
+        notification_id: None,
+        retry,
+        route: route.clone(),
+    };
+    save_record(&record_path, &record)?;
     let outcome = if local {
         nq::deliver_local(config, &intent_path, route)
     } else {
         nq::submit(config, &intent_path, route)
     };
-    let record = Record {
-        day: day(now),
-        at: now,
-        stable_event_id: stable_event_id.clone(),
-        outcome: outcome.outcome.clone(),
-        network: config.routes.delivers(INTENT_V1),
-        notification_id: outcome.notification_id.clone(),
-    };
-    let mut bytes = serde_json::to_vec_pretty(&record).map_err(|error| error.to_string())?;
-    bytes.push(b'\n');
-    write_atomic(&record_path, &bytes)?;
-    Ok(Some(json!({
-        "stable_event_id": stable_event_id,
-        "route": route,
-        "summary": body["summary"],
-        "outcome": outcome.outcome,
-        "settled": record.settled(),
-        "notification_id": outcome.notification_id,
-        "error": outcome.error,
-    })))
+    record.outcome.clone_from(&outcome.outcome);
+    record.notification_id.clone_from(&outcome.notification_id);
+    save_record(&record_path, &record)?;
+    Ok((
+        Some(json!({
+            "stable_event_id": stable_event_id,
+            "route": route,
+            "summary": body["summary"],
+            "outcome": outcome.outcome,
+            "settled": record.settled(),
+            "notification_id": outcome.notification_id,
+            "error": outcome.error,
+        })),
+        unresolved(config, &record),
+    ))
 }
 
-fn read_record(path: &Path) -> Option<Record> {
-    read_bounded(path, 64 * 1024)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+fn save_record(path: &Path, record: &Record) -> Result<(), String> {
+    let mut bytes = serde_json::to_vec_pretty(record).map_err(|error| error.to_string())?;
+    bytes.push(b'\n');
+    write_atomic(path, &bytes)
+}
+
+fn unresolved(config: &Config, record: &Record) -> Option<Value> {
+    (!record.settled()).then(|| {
+        json!({
+            "condition_id": format!("constellation:{}:attention:daily-digest", config.site),
+            "route_role": "notice",
+            "route": record.route,
+            "stable_event_id": record.stable_event_id,
+            "outcome": record.outcome,
+            "notification_id": record.notification_id,
+            "attempted_at": format_seconds(record.at),
+            "since": record.retry.since.unwrap_or(record.at),
+        })
+    })
 }
 
 #[cfg(test)]
@@ -346,6 +388,8 @@ mod tests {
             outcome: outcome.into(),
             network: true,
             notification_id: None,
+            retry: Retry::default(),
+            route: "ops".into(),
         }
     }
 
@@ -359,16 +403,8 @@ mod tests {
         assert!(!due(offset, Some(&sent), DAY + 86_399));
         assert!(due(offset, Some(&sent), DAY + 86_400 + offset));
         let failed = record(DAY + offset, "failed");
-        assert!(!due(
-            offset,
-            Some(&failed),
-            DAY + offset + RESEND_INTERVAL_SECONDS - 1
-        ));
-        assert!(due(
-            offset,
-            Some(&failed),
-            DAY + offset + RESEND_INTERVAL_SECONDS
-        ));
+        assert!(!due(offset, Some(&failed), DAY + offset + 119));
+        assert!(due(offset, Some(&failed), DAY + offset + 150));
     }
 
     #[test]

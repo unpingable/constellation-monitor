@@ -35,6 +35,9 @@ pub struct ConditionState {
     pub input_label: String,
     /// Start of the current continuous presence (unix seconds).
     pub first_seen: Option<i64>,
+    /// Newest short service recoveries, in order, across inactive passes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub short_recoveries: Vec<i64>,
     /// Last pass that observed presence.
     pub last_seen: Option<i64>,
     /// Start of the current clear interval while active.
@@ -77,11 +80,17 @@ pub struct LastIntent {
     /// `unknown` until NQ answers; then NQ's `delivery_state`, or
     /// `command_error` when NQ refused the command before custody.
     pub outcome: String,
+    /// A write-ahead decision with no recorded command result. Only that
+    /// state allows crash recovery of an unknown using the original bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_result: bool,
     /// Whether the submission could deliver: it carried `--enable-network`,
     /// or went to a local inbox. A refusal without it is deliberate.
     pub network: bool,
     /// Unix seconds of the latest submission attempt.
     pub at: i64,
+    #[serde(default)]
+    pub retry: crate::delivery::Retry,
     /// Intent file (relative to the state directory) holding the exact bytes.
     pub intent_file: String,
 }
@@ -138,6 +147,9 @@ impl State {
             }
         }
         for condition in self.conditions.values_mut() {
+            for at in &mut condition.short_recoveries {
+                clamp(at);
+            }
             for value in [
                 &mut condition.first_seen,
                 &mut condition.last_seen,
@@ -156,6 +168,9 @@ impl State {
                 .chain(condition.pending_trigger.values_mut())
             {
                 clamp(&mut last.at);
+                if let Some(at) = &mut last.retry.since {
+                    clamp(at);
+                }
             }
         }
         clamped

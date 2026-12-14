@@ -1,0 +1,75 @@
+{
+  "anchors": [
+    {
+      "components": [
+        "host_posture"
+      ],
+      "response_classes": [
+        "attention",
+        "page"
+      ],
+      "rule": "host-posture-unknown"
+    },
+    {
+      "components": [
+        "nq"
+      ],
+      "response_classes": [
+        "attention",
+        "page"
+      ],
+      "rule": "nq-no-fresh-acquisition"
+    },
+    {
+      "components": [
+        "service"
+      ],
+      "response_classes": [
+        "attention",
+        "page"
+      ],
+      "rule": "service-down"
+    },
+    {
+      "components": [
+        "nightshift"
+      ],
+      "response_classes": [
+        "attention",
+        "page"
+      ],
+      "rule": "nightshift-recurrence-missing"
+    },
+    {
+      "components": [
+        "service"
+      ],
+      "response_classes": [
+        "attention",
+        "page"
+      ],
+      "rule": "remediation-journal-critical"
+    },
+    {
+      "components": [
+        "docket"
+      ],
+      "response_classes": [
+        "attention",
+        "page"
+      ],
+      "rule": "docket-unsettled"
+    },
+    {
+      "components": [
+        "ag"
+      ],
+      "response_classes": [
+        "attention",
+        "page"
+      ],
+      "rule": "ag-executor-unavailable"
+    }
+  ],
+  "schema": "nq.escalation_registry.v1"
+}

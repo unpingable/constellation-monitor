@@ -46,3 +46,52 @@ status objects, an `nq.status_snapshot.v3` export, a scratch Nightshift
 store, saved-check results) and a fake `nq` (`tests/fixtures/fake-nq.sh`)
 that records submissions. Golden intents are in `tests/fixtures/golden/`;
 regenerate with `UPDATE_GOLDEN=1 cargo test -p constellation-attention`.
+
+## Delivery and short outages in registry v9
+
+For each condition transition and route, Attention backs off after a definite
+failure or network-enabled refusal. It keeps the retry count and original
+attempt time across passes. The minimum pauses in seconds are 120, 240, 480,
+960 and 1,920, plus up to 25% deterministic jitter from the event and route.
+Later pauses range from 3,240 to 3,600 seconds. The next evaluation after
+the deadline can send. The first five gaps total at least 3,720 seconds, so
+**at most five records in any rolling hour** can result from one continuing
+transition on one route, including the original. Once capped, at most two
+fit in a rolling hour. New triggers and resolves have separate identities
+and start their own schedules. The daily digest uses the same backoff within
+one UTC day.
+
+An interrupted write-ahead submission can replay its exact event through
+NQ's idempotent submit operation. An explicit pending or unknown outcome,
+including a timeout with no record ID, never starts another dispatch.
+Network-disabled qualification refusals remain quiet. Provider acceptance
+does not prove human receipt.
+
+Real passes keep the latest unsettled attempt per route in
+`report.json.unresolved_deliveries`, including inactive resolves. The
+`delivery_failures` array identifies the `delivery-failure` subset by site,
+condition, route and event. Unknown outcomes appear immediately. Other
+unresolved attempts appear at `delivery_failure_seconds` (top-level TOML,
+default 120) from the original attempt, even between retries. These entries
+require an independent receiver via Crow's `AttentionUnresolvedDeliveries`
+rule. They never recursively submit to NQ. NQ owns reconciliation, settlement
+and the outbox status for records including superseded attempts. Attention
+reports its last observed command result and cannot infer a particular
+record's settlement from aggregate outbox health.
+
+`service-flapping` is a notice after three short `service-down` episodes
+clear within ten minutes for the same site and unit. The window keeps only
+the latest three recovery times. Unknown and suspended observations do not
+count as recoveries. Continuous outages still use the ordinary page rule.
+The notice follows normal 120-second clear confirmation. Disabling
+`service-down` also disables this derived rule.
+
+## Page conformance
+
+[The NQ vector](conformance/nq-page-anchors.json) contains every registry
+anchor with the `page` response class, including disabled anchors, and its
+components. The legacy v2 identity list also contains notice-only names.
+Regenerate the vector after an intentional page policy change with
+`UPDATE_PAGE_ANCHORS=1 cargo test --offline -p constellation-attention --test escalation_registry page_anchor_vector_matches_compiled_registry`.
+With the variable unset, the test compares the committed bytes to the
+filtered CLI export. Use the same file to check NQ's declared policy.

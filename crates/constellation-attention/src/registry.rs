@@ -7,19 +7,18 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 
 /// Identity of this registry revision. Bump it whenever a rule's meaning changes.
-pub const REGISTRY_VERSION: &str = "constellation.attention_registry.v8";
+pub const REGISTRY_VERSION: &str = "constellation.attention_registry.v9";
 
 /// How long a cleared condition must stay clear before it is resolved.
 pub const RESOLVE_CONFIRM_SECONDS: i64 = 120;
 
 /// Minimum spacing between delivery retries for one condition and route.
-pub const RESEND_INTERVAL_SECONDS: i64 = 900;
+pub const RESEND_INTERVAL_SECONDS: i64 = 120;
+pub const RETRY_CAP_SECONDS: i64 = 3600;
 /// Minimum spacing for same-event trigger retries of ordinary notices without NQ custody.
 pub const NOTICE_RETRY_SECONDS: i64 = 300;
-/// Spacing of `PagerDuty` resubmissions of a retained record that was not
-/// accepted. NQ's runbook: retryable, resubmit after a pause. `PagerDuty`'s
-/// dedup key makes the repeat idempotent at the destination.
-pub const PAGE_RESEND_SECONDS: i64 = 120;
+/// Initial minimum pause, also used for notice routes.
+pub const PAGE_RESEND_SECONDS: i64 = RESEND_INTERVAL_SECONDS;
 /// The longest run of unknown observations an interval absorbs: one 60 s
 /// pass interval plus timer jitter. A longer run moves the start of the
 /// persistence or confirmation interval forward by its length.
@@ -217,7 +216,7 @@ pub struct Rule {
 const CARTOGRAPHY: &str = "cartography:architecture/beta-observability/docs/RUNBOOKS.md";
 const MONITOR: &str = "constellation-monitor:docs/ATTENTION.md";
 
-pub const RULES: [Rule; 15] = [
+pub const RULES: [Rule; 16] = [
     Rule {
         id: "host-posture-unknown",
         version: 1,
@@ -300,6 +299,27 @@ pub const RULES: [Rule; 15] = [
         runbook_document: CARTOGRAPHY,
         operator_response: "systemctl status <unit>; restart if failed; if it refuses to start read the preflight/identity errors.",
         condition: "NQ's current nq.systemd_unit v2 evaluation reports systemd_unit_not_active present for the unit.",
+        disabled: None,
+    },
+    Rule {
+        id: "service-flapping",
+        version: 1,
+        default_class: Class::Notice,
+        page_allowed: false,
+        response_class: ResponseClass::Attention,
+        operator_action: "",
+        escalation_reason: "",
+        response_policy: ResponsePolicy::ObserveOnly,
+        severity: "warning",
+        component: Some("service"),
+        input: InputKind::NqStatus,
+        threshold_meaning: ThresholdMeaning::Persistence,
+        default_threshold_seconds: 0,
+        fixed_persistence_seconds: 0,
+        runbook_anchor: "service-down",
+        runbook_document: CARTOGRAPHY,
+        operator_response: "Check the unit journal and restart count for repeated exits and recoveries.",
+        condition: "The unit recovered from at least three short outages in ten minutes.",
         disabled: None,
     },
     Rule {

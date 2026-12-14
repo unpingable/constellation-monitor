@@ -18,6 +18,9 @@ const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 #[path = "support/dependency_suppression.rs"]
 mod dependency_suppression;
 
+#[path = "support/delivery_and_flaps.rs"]
+mod delivery_and_flaps;
+
 #[path = "support/nq_failure_precedence.rs"]
 mod nq_failure_precedence;
 
@@ -460,29 +463,23 @@ fn sink_failure_keeps_semantic_state_and_resends_newest_later() {
         "a failed delivery stays visible"
     );
     assert_eq!(harness.calls().len(), 2, "not yet: 60 s after the attempt");
-    // PagerDuty is resubmitted 120 s after the failed attempt.
+    // Both retries are due after the first jittered pause.
     harness.fake("next_state", "accepted");
-    set(&harness, "root", ProjectedStateV1::Unknown, T0 + 780);
-    let report = harness.evaluate(T0 + 780);
+    set(&harness, "root", ProjectedStateV1::Unknown, T0 + 840);
+    let report = harness.evaluate(T0 + 840);
     let calls = harness.calls();
-    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(calls.len(), 4, "{calls:?}");
     assert_eq!(
         calls[2],
-        "resubmit n2 reference-host-posture-unknown-root-trigger-1790943180 n3 accepted"
+        "submit operations reference-host-posture-unknown-root-trigger-1790943240 n3 accepted new"
     );
-    assert_eq!(report["intents"][0]["operation"], "resubmit");
-    assert_eq!(report["intents"][0]["retry_of"], "n2");
-    // The Slack notice waits the full 900 s after its failed attempt.
-    set(&harness, "root", ProjectedStateV1::Unknown, T0 + 1500);
-    harness.evaluate(T0 + 1500);
-    assert_eq!(harness.calls().len(), 3);
-    set(&harness, "root", ProjectedStateV1::Unknown, T0 + 1560);
-    harness.evaluate(T0 + 1560);
-    let calls = harness.calls();
     assert_eq!(
         calls[3],
-        "submit operations reference-host-posture-unknown-root-trigger-1790943960 n4 accepted new"
+        "resubmit n2 reference-host-posture-unknown-root-trigger-1790943240 n4 accepted"
     );
+    assert_eq!(report["intents"][1]["operation"], "resubmit");
+    assert_eq!(report["intents"][1]["retry_of"], "n2");
+    assert_eq!(report["delivery_failures"], json!([]));
     let state = harness.state();
     let condition = &state["conditions"][UNKNOWN_ROOT];
     assert_eq!(
@@ -504,7 +501,7 @@ fn sink_failure_keeps_semantic_state_and_resends_newest_later() {
 }
 
 #[test]
-fn uncertain_notice_is_never_resent_but_pagerduty_is() {
+fn uncertain_notice_and_page_are_never_resent() {
     let mut harness = Harness::new();
     harness.host_posture("root");
     harness.fake("next_state", "unknown");
@@ -513,8 +510,7 @@ fn uncertain_notice_is_never_resent_but_pagerduty_is() {
         harness.evaluate(T0 + offset);
     }
     let calls = harness.calls();
-    assert_eq!(calls.len(), 3, "{calls:?}");
-    assert!(calls[2].starts_with("resubmit n2 "));
+    assert_eq!(calls.len(), 2, "{calls:?}");
 }
 
 #[test]
@@ -1107,6 +1103,7 @@ fn rules_lists_the_closed_registry() {
             "host-disk",
             "nq-no-fresh-acquisition",
             "service-down",
+            "service-flapping",
             "memory-pressure",
             "io-pressure",
             "nightshift-recurrence-missing",
@@ -2200,7 +2197,7 @@ fn input_notice_in_the_old_key_format_is_closed() {
 }
 
 /// Second review P8: a PagerDuty trigger NQ retained but could not deliver
-/// is resubmitted after 120 s, not 900 s.
+/// is resubmitted at the first pass after its jittered delay.
 #[test]
 fn failed_pagerduty_trigger_is_resubmitted_after_a_pause() {
     let mut harness = Harness::new();
@@ -2218,11 +2215,11 @@ fn failed_pagerduty_trigger_is_resubmitted_after_a_pause() {
         harness.evaluate(T0 + offset);
     }
     let calls = harness.calls();
+    assert_eq!(calls.len(), 4);
     assert!(
-        calls.contains(
-            &"resubmit n2 reference-host-posture-unknown-root-trigger-1790943180 n3 accepted"
-                .to_owned()
-        ),
+        calls
+            .iter()
+            .any(|line| line.starts_with("resubmit n2 ") && line.ends_with(" accepted")),
         "{calls:?}"
     );
 }
@@ -3907,7 +3904,7 @@ fn fake_nq_retains_a_non_page_v2_as_refused() {
 
 /// Round-5-style state across the upgrade: a page retained `failed` whose
 /// intent file has no `response_class`. Resubmitting that record would be
-/// refused every 120 s; instead the page is re-rendered under a new event
+/// refused on every retry; instead the page is re-rendered under a new event
 /// id, submitted, and delivered.
 #[test]
 fn legacy_failed_page_is_rerendered_and_delivered() {
@@ -3922,16 +3919,16 @@ fn legacy_failed_page_is_rerendered_and_delivered() {
     // NQ's retained copy of that record is the legacy intent too.
     harness.fake("records/nopage-n2", "");
     harness.fake("next_state", "accepted");
-    set(&harness, "root", ProjectedStateV1::Unknown, T0 + 780);
-    let output = harness.evaluate_at(T0 + 780, &[]);
+    set(&harness, "root", ProjectedStateV1::Unknown, T0 + 840);
+    let output = harness.evaluate_at(T0 + 840, &[]);
     assert!(String::from_utf8_lossy(&output.stderr).contains("re-rendered as a page"));
     let calls = harness.calls();
     assert_eq!(
-        calls[2],
-        "submit pagerduty-ops reference-host-posture-unknown-root-trigger-1790943180 n3 accepted new",
+        calls[3],
+        "submit pagerduty-ops reference-host-posture-unknown-root-trigger-1790943240 n4 accepted new",
         "{calls:?}"
     );
-    let intent: Value = serde_json::from_slice(&harness.submitted_intent("n3")).unwrap();
+    let intent: Value = serde_json::from_slice(&harness.submitted_intent("n4")).unwrap();
     assert_eq!(intent["response_class"], "page");
     assert_eq!(
         intent["transition_id"],
@@ -4272,8 +4269,8 @@ fn daily_digest_restates_active_conditions_once_a_day() {
             .count()
     };
     // Retried no sooner than the resend interval.
-    set(&harness, "root", ProjectedStateV1::Unknown, at + 300);
-    assert!(harness.evaluate(at + 300).get("digest").is_none());
+    set(&harness, "root", ProjectedStateV1::Unknown, at + 60);
+    assert!(harness.evaluate(at + 60).get("digest").is_none());
     harness.fake("next_state", "accepted");
     set(&harness, "root", ProjectedStateV1::Unknown, at + 900);
     assert_eq!(harness.evaluate(at + 900)["digest"]["settled"], true);

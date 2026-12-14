@@ -10,7 +10,7 @@ use constellation_attention::engine::{self, PassOptions};
 use constellation_attention::intent::policy_digest_with;
 use constellation_attention::registry::{
     NOTICE_RETRY_SECONDS, PAGE_RESEND_SECONDS, REGISTRY_VERSION, RESEND_INTERVAL_SECONDS,
-    RESOLVE_CONFIRM_SECONDS, RULES, UNKNOWN_GAP_SECONDS, escalation_registry,
+    RESOLVE_CONFIRM_SECONDS, RETRY_CAP_SECONDS, RULES, UNKNOWN_GAP_SECONDS, escalation_registry,
 };
 use constellation_attention::state::State;
 use constellation_attention::util::parse_rfc3339;
@@ -136,6 +136,7 @@ fn run() -> Result<u8, (u8, String)> {
                 "resend_interval_seconds": RESEND_INTERVAL_SECONDS,
                 "notice_trigger_retry_seconds": NOTICE_RETRY_SECONDS,
                 "page_resend_seconds": PAGE_RESEND_SECONDS,
+                "retry_cap_seconds": RETRY_CAP_SECONDS,
                 "unknown_gap_seconds": UNKNOWN_GAP_SECONDS,
                 "rules": RULES,
             }));
