@@ -267,3 +267,8 @@ No test count substitutes for that session.
 Published runbook content, committed release receipts, external supervision,
 and site activation remain with their owning release lanes. The status index
 links the standalone page; the Operations Board may consume the same page.
+
+## Monitor delegated work
+
+See [the work-record guide](WORK-RECORDS.md) for the installed collector,
+alert routing, and Workbench inspection.
