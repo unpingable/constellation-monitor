@@ -172,10 +172,19 @@ async function run(input) {
   }
 }
 
-let raw = '';
-for await (const chunk of process.stdin) raw += chunk;
+async function readInput() {
+  let bytes = 0;
+  const chunks = [];
+  for await (const chunk of process.stdin) {
+    bytes += chunk.length;
+    if (bytes > 64 * 1024) throw new Error('browser input too large');
+    chunks.push(chunk);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
+
 try {
-  const records = await run(JSON.parse(raw));
+  const records = await run(await readInput());
   process.stdout.write(JSON.stringify(records) + '\n');
 } catch {
   process.stdout.write('[["browser_unavailable",0]]\n');

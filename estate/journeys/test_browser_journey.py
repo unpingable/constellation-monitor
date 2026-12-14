@@ -1,6 +1,6 @@
 """Exercise the scheduled runner's browser mode against a disposable TLS app."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import base64
 import hashlib
@@ -8,7 +8,10 @@ from http import HTTPStatus
 import json
 import os
 from pathlib import Path
+import select
 import shlex
+import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -54,14 +57,18 @@ def browser_data(origin):
     return value
 
 
+def command(config, *mode):
+    return [sys.executable, "-I", str(FILE), "--config", str(config), "--instance", "fixture", *mode]
+
+
 def run(config, *mode):
-    return subprocess.run([sys.executable, "-I", str(FILE), "--config", str(config), "--instance", "fixture", *mode],
-                          check=False, capture_output=True, text=True, timeout=13)
+    return subprocess.run(command(config, *mode), check=False, capture_output=True, text=True, timeout=13)
 
 
 @contextmanager
 def private_app(tls):
-    state = {"password": "local-fixture-secret", "expired": False, "calls": [], "signin_cookies": [], "posts": [],
+    state = {"password": "local-fixture-secret", "expired": False, "hold_result": False,
+             "calls": [], "signin_cookies": [], "posts": [],
              "redirect": None, "form_action": None}
 
     class Handler(BaseHTTPRequestHandler):
@@ -86,7 +93,8 @@ def private_app(tls):
                 self.reply(200, APP) if valid_session else self.reply(303, Location="/sign-in")
             elif self.path == "/protected-read":
                 if valid_session and not state["expired"]:
-                    self.reply(200, b'{"access":"read-only"}', content_type="application/json")
+                    body = b"{}" if state["hold_result"] else b'{"access":"read-only"}'
+                    self.reply(200, body, content_type="application/json")
                 else:
                     self.reply(401, b"Session expired")
             else:
@@ -245,3 +253,95 @@ def test_browser_refuses_foreign_form_and_307_credential_forwarding(tmp_path, ve
             assert redirected.returncode == 1 and "use_account: skipped" in redirected.stdout, redirected
             assert state["posts"] == ["/sign-in"]
     assert not received
+
+
+def processes_under(runner):
+    pending = [runner]
+    visited = set()
+    while pending:
+        pid = pending.pop()
+        if pid in visited:
+            continue
+        visited.add(pid)
+        proc = Path(f"/proc/{pid}")
+        try:
+            for thread in (proc / "task").iterdir():
+                pending.extend(int(child) for child in (thread / "children").read_text().split())
+            yield proc
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+
+
+@pytest.mark.parametrize("stop", ["deadline", "sigterm", "sigint", "helper_crash"])
+def test_browser_lifetime_contains_detached_chromium(tmp_path, verified_tls, browser_binary, monkeypatch, stop):
+    monkeypatch.setenv("CONSTELLATION_JOURNEY_CHROMIUM", str(browser_binary))
+    with private_app(verified_tls) as (origin, state), ExitStack() as resources:
+        state["hold_result"] = True
+        config, _ = definition(tmp_path, browser_data(origin) | {"deadline_seconds": 6})
+        credential = tmp_path / "browser.json"
+        credential.write_text('{"username":"fixture@example.invalid","password":"local-fixture-secret"}')
+        credential.chmod(0o600)
+        metrics = tmp_path / "journey-fixture.prom"
+        args = command(config, "--credential-file", str(credential), "--textfile", str(metrics))
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as worker:
+            try:
+                until = time.monotonic() + 5
+                while "/protected-read" not in state["calls"] and worker.poll() is None and time.monotonic() < until:
+                    time.sleep(0.025)
+                assert "/protected-read" in state["calls"], "Chromium did not reach the protected action"
+                helper_path = os.fsencode(FILE.with_name("constellation-browser.mjs"))
+                proc = next(path for path in processes_under(worker.pid)
+                            if (path / "cmdline").read_bytes().split(b"\0")[1:2] == [helper_path])
+                helper = int(proc.name)
+                child_pid = next(line for line in (proc / "status").read_text().splitlines() if line.startswith("NSpid:"))
+                assert child_pid.split()[-1] == "1"
+                profiles = list((proc / "root/dev/shm").glob("constellation-browser-*"))
+                assert len(profiles) == 1 and profiles[0].is_dir()
+                assert not (Path("/dev/shm") / profiles[0].name).exists()
+                helper_fd = os.pidfd_open(helper)
+                resources.callback(os.close, helper_fd)
+                browser_fds = []
+                executable = Path(os.environ["SITE_TEST_JOURNEY_CHROMIUM"]).resolve().name[:15]
+                for child in processes_under(helper):
+                    pid = int(child.name)
+                    try:
+                        if pid != helper and (child / "comm").read_text().strip() == executable:
+                            fd = os.pidfd_open(pid)
+                            resources.callback(os.close, fd)
+                            browser_fds.append(fd)
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+                assert browser_fds, "No live Chromium processes in the browser namespace"
+
+                if stop == "helper_crash":
+                    signal.pidfd_send_signal(helper_fd, signal.SIGKILL)
+                elif stop in ("sigterm", "sigint"):
+                    worker.send_signal(signal.Signals[stop.upper()])
+                stdout, stderr = worker.communicate(timeout=9)
+                for fd in [helper_fd, *browser_fds]:
+                    assert select.select([fd], [], [], 2)[0] == [fd]
+                assert not profiles[0].exists()
+                assert stderr == ""
+
+                if stop == "deadline":
+                    assert worker.returncode == 1 and "browser_deadline_elapsed" in stdout
+                elif stop == "helper_crash":
+                    assert worker.returncode == 1 and "browser_unavailable" in stdout
+                else:
+                    assert worker.returncode == 128 + signal.Signals[stop.upper()]
+                    assert not metrics.exists()
+            finally:
+                if worker.poll() is None:
+                    worker.kill()
+                    worker.communicate(timeout=3)
+
+
+def test_browser_helper_refuses_oversized_input():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required for the private helper")
+    helper = FILE.with_name("constellation-browser.mjs")
+    result = subprocess.run([node, str(helper)], input=b" " * (64 * 1024 + 1),
+                            capture_output=True, check=True, timeout=3)
+    assert json.loads(result.stdout) == [["browser_unavailable", 0]]
+    assert not result.stderr

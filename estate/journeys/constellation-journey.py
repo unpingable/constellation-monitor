@@ -310,6 +310,10 @@ def request_timeout(*_):
     raise TimeoutError("journey request deadline")
 
 
+def stop_browser_attempt(number, _):
+    raise SystemExit(128 + number)
+
+
 def request(spec, step, timeout, authorization):
     workbench = step.get("kind") == "workbench_query"
     expect_json = workbench or "json_equals" in step or "freshness" in step
@@ -381,39 +385,46 @@ def request(spec, step, timeout, authorization):
 
 
 def browser_attempt(spec, credential, started):
-    spent = time.monotonic() - started
+    deadline = started + spec.deadline
     payload = json.dumps({
         "origin": spec.origin.geturl(), "browser": spec.browser, "steps": spec.steps,
-        "credential": credential, "budget_ms": max(0, int((spec.deadline - spent) * 1000)),
+        "credential": credential, "budget_ms": max(0, int((deadline - time.monotonic()) * 1000)),
     })
     helper = Path(__file__).with_name("constellation-browser.mjs")
     env = os.environ.copy()
     for key in ("DEBUG", "PWDEBUG", "NODE_OPTIONS", "NODE_DEBUG", "NODE_DEBUG_NATIVE", "SSLKEYLOGFILE"):
         env.pop(key, None)
     node = env.get("CONSTELLATION_JOURNEY_NODE", "node")
+    # Playwright may detach Chromium into its own process group. Make the
+    # helper PID 1 so its exit closes the whole namespace and profile mount.
+    command = [
+        "bwrap", "--unshare-pid", "--as-pid-1", "--die-with-parent", "--new-session",
+        "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+        "--tmpfs", "/dev/shm", "--setenv", "TMPDIR", "/dev/shm",
+        "--", node, str(helper),
+    ]
     records = []
     failure = "browser_unavailable"
+    handlers = {number: signal.signal(number, stop_browser_attempt) for number in (signal.SIGINT, signal.SIGTERM)}
     try:
-        with subprocess.Popen([node, str(helper)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, text=True, encoding="utf-8", env=env) as process:
-            try:
-                output, _ = process.communicate(payload, timeout=max(0, spec.deadline - spent) + 1)
-            except subprocess.TimeoutExpired:
-                process.terminate()
-                try:
-                    process.communicate(timeout=2)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.communicate()
-                failure = "browser_deadline_elapsed"
-            else:
-                candidate = read_json(output) if process.returncode == 0 and len(output) <= 4096 else []
-                if (isinstance(candidate, list) and 1 <= len(candidate) <= len(spec.step_ids)
-                        and all(isinstance(row, list) and len(row) == 2 and row[0] in BROWSER_CODES
-                                and between(row[1], 0, spec.deadline + 1) for row in candidate)):
-                    records = candidate
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(command, remaining)
+        execution = subprocess.run(command, input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   text=True, encoding="utf-8", env=env, timeout=remaining)
+        output = execution.stdout
+        candidate = read_json(output) if execution.returncode == 0 and len(output) <= 4096 else []
+        if (isinstance(candidate, list) and 1 <= len(candidate) <= len(spec.step_ids)
+                and all(isinstance(row, list) and len(row) == 2 and row[0] in BROWSER_CODES
+                        and between(row[1], 0, spec.deadline + 1) for row in candidate)):
+            records = candidate
+    except subprocess.TimeoutExpired:
+        failure = "browser_deadline_elapsed"
     except (OSError, ValueError, TypeError, OverflowError, RecursionError):
         pass
+    finally:
+        for number, handler in handlers.items():
+            signal.signal(number, handler)
     if not records:
         records = [[failure, 0]]
     results = {name: Result(BROWSER_CODES[code], duration, detail=code)

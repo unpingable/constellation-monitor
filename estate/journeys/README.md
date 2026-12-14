@@ -154,9 +154,10 @@ for the chosen authentication mode. A manual run may use `--credential-file`.
 Missing or inadmissible credentials report `credential_unavailable` before
 starting the browser.
 
-The optional browser runtime uses installed Node.js, Playwright and a
-sandbox-capable Chromium. The locally tested combination is Node 24,
-Playwright 1.63.0 and Chromium 153. Install the reviewed Playwright package
+The optional browser runtime uses Bubblewrap with unprivileged namespaces,
+installed Node.js, Playwright and a sandbox-capable Chromium. The locally
+tested combination is Bubblewrap 0.9, Node 24, Playwright 1.63.0 and
+Chromium 153. Install the reviewed Playwright package
 in an operator-owned location. Use a per-instance service drop-in to give
 Chromium enough memory and tell the runner where to find its approved
 dependencies. After copying the units below, run
@@ -173,12 +174,14 @@ Environment=CONSTELLATION_JOURNEY_CHROMIUM=/absolute/path/to/chromium
 
 Each attempt starts an isolated browser profile and uses Chromium's normal
 TLS verification. Its certificate trust must work from a fresh profile.
-Browser HTTP traffic is restricted to the declared HTTPS
-authority, including on redirects. The runner closes the browser and removes
-its temporary profile after each normal attempt. It records no page content,
+Browser HTTP traffic is restricted to the declared HTTPS authority,
+including on redirects. The browser processes and memory-backed profile
+belong to the attempt's PID namespace. They are retired when the helper
+exits or the runner stops it, including on deadline or on Ctrl-C or
+SIGTERM in a manual invocation. The runner records no page content,
 cookies, screenshots or traces. Third-party sign-in, MFA, multiple origins
 and persistence across timer occurrences are outside this browser contract.
-[Playwright browser contexts](https://playwright.dev/docs/api/class-browser)
+[Playwright browser contexts](https://playwright.dev/docs/api/class-browser), [Linux PID namespace lifecycle](https://man7.org/linux/man-pages/man7/pid_namespaces.7.html)
 
 ## Run with the existing textfile scraper
 
