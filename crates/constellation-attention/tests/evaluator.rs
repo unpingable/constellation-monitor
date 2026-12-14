@@ -6498,6 +6498,47 @@ fn metric_pending_holds_the_episode_until_current_clear_is_confirmed() {
 }
 
 #[test]
+fn value_coded_metric_alert_holds_through_loss_and_recovers_with_clear_evidence() {
+    let harness = metric_alerts_harness();
+    let write = |offset, value: Option<&str>, complete| {
+        write_metric_alerts(&harness, T0 + offset, |doc| {
+            if value.is_none() {
+                quiet(doc, "HostSwapExhausted");
+            }
+            let rule = metric_rule(doc, "HostSwapExhausted");
+            rule["labels"]["constellation_value_codes"] = json!("v1");
+            if let Some(value) = value {
+                rule["instances"][0]["value"] = json!(value);
+                let site = rule["instances"][0]["labels"]["site"].as_str().unwrap();
+                rule["value_code_counts"] = json!([{
+                    "count": if complete { 1 } else { 2 }, "site": site,
+                    "state": "firing", "value": value
+                }]);
+            } else {
+                rule["value_code_counts"] = json!([]);
+            }
+        });
+        harness.evaluate(T0 + offset)
+    };
+    for offset in [0, 90] {
+        let report = write(offset, Some("3"), true);
+        assert!(alert_intents(&report).iter().all(|(id, _, _)| id != SWAP));
+    }
+    write(150, Some("1"), true);
+    let detected = write(240, Some("1"), true);
+    assert!(alert_intents(&detected).contains(&(SWAP.into(), "notice".into(), "trigger".into())));
+    for (offset, code, complete) in [(330, "2", true), (420, "4", true), (510, "1", false)] {
+        let report = write(offset, Some(code), complete);
+        assert_eq!(condition(&report, SWAP).unwrap()["active"], true);
+        assert!(alert_intents(&report).iter().all(|(id, _, _)| id != SWAP));
+    }
+    write(600, None, true);
+    write(690, None, true);
+    let recovered = write(780, None, true);
+    assert!(alert_intents(&recovered).contains(&(SWAP.into(), "notice".into(), "resolve".into())));
+}
+
+#[test]
 fn ordinary_notice_retry_wait_is_attributable_and_does_not_hold_a_new_trigger() {
     let harness = metric_alerts_harness();
     let independent =

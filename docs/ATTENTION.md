@@ -1075,3 +1075,16 @@ These are operator acceptance items.
   `state`: NQ reports `healthy` for both instance and evaluation components
   while a unit is down. It cannot tell failed from inactive or not-found.
 - Docket and AG inputs are not deployed; their rules stay disabled.
+
+### Value-coded metric alerts
+
+A metric rule with the static label `constellation_value_codes: "v1"` uses
+value 1 for a measured condition. A firing instance with this value can
+trigger the condition. Other active values represent insufficient evidence
+such as collector failure, missing observations, stale observations, or a
+warming measurement. They hold a previous condition when no measured
+failure remains. The collector counts every instance by site, state and
+value before limiting the displayed instance details. Attention treats an
+absent or inconsistent summary as unknown. Install the matching collector
+and use the evaluator's `metric_value_codes_v1` build capability when
+selecting these rules.

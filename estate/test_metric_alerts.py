@@ -183,3 +183,15 @@ def test_window_companion_runtime_survives_collection():
     assert rule["last_evaluation"] == source["lastEvaluation"]
     assert rule["instance_count"] == rule["last_samples"] == 1
     assert rule["instances"][0]["labels"] == {"site": "labelwatch", "systemd_unit": "queue.service"}
+
+
+def test_summary_carries_value_codes_after_instance_details_are_truncated():
+    api = copy.deepcopy(VECTOR["api"])
+    swap = next(r for g in api["data"]["groups"] for r in g["rules"] if r["name"] == "HostSwapExhausted")
+    swap["labels"]["constellation_value_codes"] = "v1"
+    one = swap["alerts"][0]
+    swap["alerts"] = [dict(one, value="3") for _ in range(m.INSTANCE_LIMIT)] + [dict(one, value="1")]
+    doc = m.document(api, "crow", VECTOR["generated_at"])
+    rule = next(r for r in doc["rules"] if r["name"] == "HostSwapExhausted")
+    assert {row["value"]: row["count"] for row in rule["value_code_counts"]} == {"1": 1, "3": m.INSTANCE_LIMIT}
+    assert all(row["value"] == "3" for row in rule["instances"])

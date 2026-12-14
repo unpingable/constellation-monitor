@@ -16,6 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SCHEMA = "constellation.metric_alerts/v1"
 LIMIT = 1 << 20  # the rules API answer must fit in 1 MiB, as for the estate collector
 SUMMARY_LIMIT = 300
+VALUE_CODES_LABEL = "constellation_value_codes"
 INSTANCE_LIMIT = 32  # instances kept per rule; the count is always carried
 
 
@@ -56,6 +57,20 @@ def _instance(alert):
     }
 
 
+def value_code_counts(alerts):
+    """Complete value/state counts by site, before instance detail is truncated."""
+    counts = {}
+    for alert in alerts:
+        state = alert.get("state")
+        if state not in ("firing", "pending", "inactive"):
+            continue
+        site = str((alert.get("labels") or {}).get("site", ""))[:128]
+        value = str(alert.get("value", ""))[:64]
+        key = (site, state, value)
+        counts[key] = counts.get(key, 0) + 1
+    return [dict(site=s, state=t, value=v, count=n) for (s, t, v), n in sorted(counts.items())]
+
+
 def document(api, site, generated_at, declared=None):
     """The document for one API answer. `generated_at` is the read time (RFC 3339)."""
     collector = _collector()
@@ -91,6 +106,8 @@ def document(api, site, generated_at, declared=None):
                 "firing_sites": dict(sorted(firing_sites.items())),
                 "instances": [_instance(a) for a in alerts[:INSTANCE_LIMIT]],
             })
+            if VALUE_CODES_LABEL in (rule.get("labels") or {}):
+                rules[-1]["value_code_counts"] = value_code_counts(alerts)
     rules.sort(key=lambda r: (r["file"], r["group"], r["name"]))
     effective = policy_sha256(policy)
     return {
@@ -272,7 +289,8 @@ def main(argv=None):
         rows = check_targets(policy, args.key_sites)
         rejected = [r for r in rows if not r["admitted"]]
         print(json.dumps({"schema": "constellation.metric_alert_admission/v1", "declared_policy_sha256": declared_sha256(args.declared),
-                          "sites": args.key_sites, "rules": rows, "rejected": len(rejected)}, indent=1, sort_keys=True))
+                          "sites": args.key_sites, "rules": rows, "rejected": len(rejected),
+                          "capabilities": ["metric_value_codes_v1"]}, indent=1, sort_keys=True))
         for r in rejected:
             for x in r["rejected"]:
                 sys.stderr.write("rule_rejected:%s%s: %s\n" % (r["rule"], " (%s)" % x["site"] if x["site"] else "", x["reason"]))

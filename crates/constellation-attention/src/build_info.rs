@@ -13,8 +13,9 @@ pub const BUILD_INFO_SCHEMA: &str = "constellation.attention_build_info.v1";
 /// Final completion fields in published pass reports. This backport does not
 /// advertise the newer route, delivery-exit-code or evaluator capabilities.
 pub const REPORT_EXIT_FIELDS: &str = "report_exit_fields";
-/// Only the backported report capability is advertised by this build.
-pub const CAPABILITIES: &[&str] = &[REPORT_EXIT_FIELDS];
+/// Metric alert acquisition codes hold open episodes through unavailable evidence.
+pub const METRIC_VALUE_CODES_V1: &str = "metric_value_codes_v1";
+pub const CAPABILITIES: &[&str] = &[REPORT_EXIT_FIELDS, METRIC_VALUE_CODES_V1];
 
 #[derive(Debug, Serialize)]
 pub struct BuildInformation {
@@ -77,7 +78,7 @@ mod tests {
         assert_eq!(value["registry"], REGISTRY_VERSION);
         assert_eq!(
             value["capabilities"],
-            serde_json::json!(["report_exit_fields"])
+            serde_json::json!(["report_exit_fields", "metric_value_codes_v1"])
         );
         let commit = value["source_commit"].as_str().unwrap();
         assert!(

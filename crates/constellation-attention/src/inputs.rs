@@ -1684,6 +1684,75 @@ pub fn admit_metric_alert<'s>(name: &str, sites: &[Option<&'s str>]) -> Admissio
 }
 
 /// The `site` label of an alert instance.
+const METRIC_VALUE_CODES_LABEL: &str = "constellation_value_codes";
+
+#[derive(Debug, PartialEq, Eq)]
+struct MetricValueState {
+    present: bool,
+    uncertain: bool,
+}
+
+fn metric_value_state(rule: &Value, site: Option<&str>) -> Result<MetricValueState, &'static str> {
+    if rule["labels"][METRIC_VALUE_CODES_LABEL] != "v1" {
+        return Err("unsupported metric value-code contract");
+    }
+    let instances = rule["instance_count"]
+        .as_u64()
+        .ok_or("missing instance count")?;
+    let counts = rule["value_code_counts"]
+        .as_array()
+        .ok_or("missing value-code summary from metric-alert collector")?;
+    let mut result = MetricValueState {
+        present: false,
+        uncertain: false,
+    };
+    let mut accounted = 0_u64;
+    let mut active = 0_u64;
+    let mut firing = 0_u64;
+    for row in counts {
+        let site_label = row["site"].as_str().ok_or("invalid value-code site")?;
+        let state = row["state"].as_str().ok_or("invalid value-code state")?;
+        let count = row["count"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or("invalid value-code count")?;
+        accounted = accounted
+            .checked_add(count)
+            .ok_or("value-code count overflow")?;
+        if state == "inactive" {
+            continue;
+        }
+        active = active
+            .checked_add(count)
+            .ok_or("value-code count overflow")?;
+        match state {
+            "firing" => {
+                firing = firing
+                    .checked_add(count)
+                    .ok_or("value-code count overflow")?
+            }
+            "pending" => {}
+            _ => return Err("invalid value-code state"),
+        }
+        if site.is_none_or(|expected| site_label == expected) {
+            let value = row["value"].as_str().and_then(|v| v.parse::<f64>().ok());
+            result.present |= state == "firing" && value == Some(1.0);
+            result.uncertain |= value != Some(1.0);
+        }
+    }
+    // An unaccounted instance could carry an acquisition-loss code.
+    let consistent = match rule["state"].as_str() {
+        Some("firing") => firing > 0,
+        Some("pending") => firing == 0 && active > 0,
+        Some("inactive") => active == 0,
+        _ => false,
+    };
+    if !consistent || accounted != instances {
+        return Err("value-code summary disagrees with rule state or instance count");
+    }
+    Ok(result)
+}
+
 fn instance_site(instance: &Value) -> Option<&str> {
     instance.pointer("/labels/site").and_then(Value::as_str)
 }
@@ -2103,7 +2172,7 @@ fn metric_alerts(context: &Context<'_>, input: &MetricAlertsInput, read: &mut In
                     .collect(),
                 None => firing.clone(),
             };
-            let present = match site {
+            let raw_present = match site {
                 Some(site) => match firing_sites {
                     Some(summary) => summary
                         .get(site)
@@ -2113,6 +2182,28 @@ fn metric_alerts(context: &Context<'_>, input: &MetricAlertsInput, read: &mut In
                 },
                 None => state == "firing",
             };
+            let coded = rule["labels"]
+                .get(METRIC_VALUE_CODES_LABEL)
+                .map(|_| metric_value_state(rule, site));
+            let present = match &coded {
+                Some(Ok(state)) => state.present,
+                Some(Err(_)) => false,
+                None => raw_present,
+            };
+            let value_problem = match coded {
+                Some(Err(error)) => Some(error),
+                Some(Ok(state)) if state.uncertain => {
+                    Some("metric evidence is unavailable or invalid")
+                }
+                _ => None,
+            };
+            if let Some(problem) = value_problem {
+                report.fault(
+                    "indeterminate",
+                    InputStatus::NotCurrent,
+                    &format!("alert {name}: {problem}"),
+                );
+            }
             let detail_complete = rule["instance_count"].as_u64() == Some(instances.len() as u64);
             let mut pending = instances
                 .iter()
@@ -2175,7 +2266,7 @@ fn metric_alerts(context: &Context<'_>, input: &MetricAlertsInput, read: &mut In
                 Observation::Unknown
             } else if present {
                 Observation::Present
-            } else if no_data || drift.is_some() || unit_window_missing {
+            } else if value_problem.is_some() || no_data || drift.is_some() || unit_window_missing {
                 Observation::Unknown
             } else {
                 Observation::Clear
@@ -2236,6 +2327,9 @@ fn metric_alerts(context: &Context<'_>, input: &MetricAlertsInput, read: &mut In
                 "generated_at": document.get("generated_at"),
                 "policy_sha256": effective,
             });
+            if rule["labels"].get(METRIC_VALUE_CODES_LABEL).is_some() {
+                reference["value_code_counts"] = rule["value_code_counts"].clone();
+            }
             if let Some(witness) = quiet_window {
                 reference["window_validity"] = json!({
                     "alert": witness["name"],
@@ -2255,6 +2349,9 @@ fn metric_alerts(context: &Context<'_>, input: &MetricAlertsInput, read: &mut In
                 reference["instances_other_sites"] = json!(other_sites.len());
             }
             let mut note = match observation {
+                Observation::Unknown if !unknown && value_problem.is_some() => {
+                    format!("{name} unknown: {}", value_problem.unwrap_or_default())
+                }
                 Observation::Unknown if !unknown && no_data => format!(
                     "{name} unknown: query fetched no series (metric missing, or its window has no history yet)"
                 ),
