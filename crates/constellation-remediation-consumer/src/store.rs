@@ -67,8 +67,8 @@ pub struct Episode {
     pub scope: String,
     pub campaign: String,
     pub occurrence: String,
-    /// `opening` → `driving` → `awaiting_postcondition`; closed episodes
-    /// carry `outcome`.
+    /// `opening` → `driving` → optional `reconciliation_required` →
+    /// `awaiting_postcondition`. Closed episodes carry `outcome`.
     pub phase: String,
     /// Durable fence: set before `dispatch` is invoked, never cleared. With
     /// it set the consumer only ever polls or recovers.

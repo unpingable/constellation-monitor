@@ -49,8 +49,9 @@ snapshot() {
       body="{\"meta\":{\"key\":$k}}";;
     authorization_consumed) body="{\"issuance\":{\"issuance\":\"$ISS\",\"key\":$k}}";;
     dispatched) body="{\"authorized\":{\"issuance\":{\"issuance\":\"$ISS\",\"key\":$k}},\"custody\":{\"attempt\":\"$ATT\"}}";;
-    reconciliation_required) body="{\"dispatch\":{\"authorized\":{\"issuance\":{\"key\":$k}},\"custody\":{\"attempt\":\"$ATT\"}}}";;
+    reconciliation_required) body="{\"dispatch\":{\"authorized\":{\"issuance\":{\"key\":$k}},\"custody\":{\"issuance\":\"$ISS\",\"attempt\":\"$ATT\"}}}";;
     settled_observation_required)
+      if [ -e "$dir/wrong_attempt" ]; then local ATT="$D0"; fi
       body="{\"dispatch\":{\"authorized\":{\"issuance\":{\"key\":$k}}},\"settlement\":{\"attempt\":\"$ATT\",\"issuance\":\"$ISS\",\"outcome\":\"$(get outcome)\",\"settled_at_unix_ms\":$(get settled_at),\"settlement\":\"$SET\"}}";;
     completed) body="{\"meta\":{\"key\":$(key "$(get cont)")}}";;
     *) echo "fake has no state $pc" >&2; exit 70;;
@@ -97,7 +98,7 @@ case "$cmd" in
       authorization_consumed)
         if [ -e "$st/docket" ]; then put pc dispatched; settle recover; printf '{"result":"advanced","record":%s}\n' "$(snapshot)"
         else printf '{"result":"issuance_not_accepted","record":{"issuance":"%s"}}\n' "$ISS"; fi;;
-      dispatched) settle recover; printf '{"result":"advanced","record":%s}\n' "$(snapshot)";;
+      dispatched|reconciliation_required) settle recover; printf '{"result":"advanced","record":%s}\n' "$(snapshot)";;
       *) printf '{"result":"external_revalidation","record":"none"}\n';;
     esac;;
   continue) expect settled_observation_required; refuse; put cont "$(field occurrence "$input")"; put pc observation_required; snapshot;;

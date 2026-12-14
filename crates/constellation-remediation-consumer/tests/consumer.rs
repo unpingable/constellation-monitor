@@ -640,6 +640,61 @@ fn prestate_selects_the_enrolled_plan() {
 }
 
 #[test]
+fn indeterminate_dispatch_consumes_later_settlement_on_the_next_pass() {
+    let harness = Harness::new();
+    harness.control("dispatch_outcome", "indeterminate");
+    assert_eq!(harness.result(), "indeterminate");
+    let original = harness.state()["active"].clone();
+    assert_eq!(harness.count("ag complete"), 0);
+    assert_eq!(harness.effects(), 1);
+
+    // Docket now has the result. Only AG recovery can bring it into this campaign.
+    harness.control("dispatch_outcome", "success");
+    assert_eq!(harness.result(), "completed");
+    assert_eq!(original["dispatch_started"], true);
+    let closed = &harness.state()["closed"][0];
+    for key in ["episode", "campaign", "issuance", "attempt"] {
+        assert!(original[key].is_string(), "{key}");
+        assert_eq!(closed[key], original[key]);
+    }
+    assert!(closed["settlement"].is_string());
+    assert_eq!(harness.closed_outcomes(), ["completed"]);
+    assert_eq!(harness.events("settled").len(), 1);
+    assert_eq!(harness.count("ag continue"), 1);
+    assert_eq!(harness.events("postcondition").len(), 1);
+    assert_eq!(harness.count("ag complete"), 1);
+    assert_eq!(harness.result(), "abstained");
+    assert_eq!(harness.abstentions(), ["episode_already_attempted"]);
+    assert_eq!(harness.count("ag init"), 1);
+    assert_eq!(harness.count("ag authorize"), 1);
+    assert_eq!(harness.count("ag dispatch"), 1);
+    assert_eq!(harness.effects(), 1);
+}
+
+#[test]
+fn indeterminate_dispatch_rejects_another_attempts_settlement() {
+    let harness = Harness::new();
+    harness.control("dispatch_outcome", "indeterminate");
+    assert_eq!(harness.result(), "indeterminate");
+    let original = harness.state()["active"].clone();
+    harness.control("dispatch_outcome", "success");
+    harness.control("wrong_attempt", "");
+    assert_eq!(harness.result(), "indeterminate");
+    assert_eq!(harness.state()["active"], original);
+    assert_eq!(harness.events("reconciliation_mismatch").len(), 1);
+    assert_eq!(harness.count("ag continue"), 0);
+    assert_eq!(harness.count("ag complete"), 0);
+
+    // AG status already holds the settlement. Consume it without a new query.
+    let recoveries = harness.count("ag recover");
+    fs::remove_file(harness.path("fake/wrong_attempt")).unwrap();
+    assert_eq!(harness.result(), "completed");
+    assert_eq!(harness.count("ag recover"), recoveries);
+    assert_eq!(harness.count("ag dispatch"), 1);
+    assert_eq!(harness.effects(), 1);
+}
+
+#[test]
 fn indeterminate_dispatch_is_never_retried() {
     let harness = Harness::new();
     harness.control("dispatch_outcome", "indeterminate");
@@ -650,8 +705,24 @@ fn indeterminate_dispatch_is_never_retried() {
         harness.count("systemctl start constellation-attention.service"),
         0
     );
-    assert_eq!(harness.result(), "abstained");
-    assert_eq!(harness.abstentions(), ["episode_already_attempted"]);
+    let original = harness.state()["active"].clone();
+    assert_eq!(original["phase"], "reconciliation_required");
+    let after = u64::try_from(original["window_until"].as_i64().unwrap() + 1).unwrap() * 1000;
+    let recoveries = harness.count("ag recover");
+    assert_eq!(
+        run_pass(&harness.config(), &|| after).unwrap().result,
+        "indeterminate"
+    );
+    assert_eq!(harness.count("ag recover"), recoveries + 1);
+    assert_eq!(harness.state()["active"], original);
+    assert!(harness.closed_outcomes().is_empty());
+
+    // An explicit halt in the original AG campaign ends the wait.
+    fs::write(harness.path("campaign/active.sqlite.d/pc"), "halted").unwrap();
+    assert_eq!(harness.result(), "halted");
+    assert_eq!(harness.closed_outcomes(), ["halted"]);
+    assert_eq!(harness.count("ag complete"), 0);
+    assert_eq!(harness.count("ag init"), 1);
     assert_eq!(harness.count("ag dispatch"), 1);
     assert_eq!(harness.effects(), 1);
 }

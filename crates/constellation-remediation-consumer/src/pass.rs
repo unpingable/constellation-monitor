@@ -444,6 +444,40 @@ fn is_digest(value: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// While reconciling, only AG can halt the original occurrence or supply
+/// Docket's exact result. Never replace a known attempt with a different one.
+fn matches_reconciliation(episode: &Episode, pc: &str, snapshot: &Value) -> bool {
+    let state = &snapshot["state"][pc];
+    if pc == "halted" {
+        return state["meta"]["key"]["campaign"] == episode.campaign
+            && state["meta"]["key"]["occurrence"] == episode.occurrence;
+    }
+    let key = &state["dispatch"]["authorized"]["issuance"]["key"];
+    let record = match pc {
+        "reconciliation_required" => &state["dispatch"]["custody"],
+        "settled_observation_required" => {
+            let settlement = &state["settlement"];
+            if !settlement["settlement"].as_str().is_some_and(is_digest)
+                || !matches!(settlement["outcome"].as_str(), Some("success" | "failure"))
+                || !settlement["settled_at_unix_ms"].is_u64()
+            {
+                return false;
+            }
+            settlement
+        }
+        _ => return false,
+    };
+    key["campaign"] == episode.campaign
+        && key["occurrence"] == episode.occurrence
+        && record["issuance"].as_str().is_some_and(is_digest)
+        && record["issuance"].as_str() == episode.issuance.as_deref()
+        && record["attempt"].as_str().is_some_and(is_digest)
+        && episode
+            .attempt
+            .as_ref()
+            .is_none_or(|id| record["attempt"] == *id)
+}
+
 fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
     let mut bytes = [0u8; N];
     fs::File::open("/dev/urandom")
@@ -1368,25 +1402,34 @@ impl Pass<'_> {
     }
 
     fn drive(&mut self) -> Result<String, String> {
+        let mut reconciled = false;
         for _ in 0..DRIVE_STEPS_MAX {
             let episode = self.active()?;
+            let reconciling = episode.phase == "reconciliation_required";
             let snapshot = match self.external.ag_status() {
                 Ok(snapshot) => snapshot,
                 Err(failure) => {
                     self.event("ag_unreadable", failure_detail(&failure))?;
-                    if self.now_seconds() >= episode.window_until {
+                    if !reconciling && self.now_seconds() >= episode.window_until {
                         return self.close("ag_unreadable", failure_detail(&failure));
                     }
                     return Ok("pending".into());
                 }
             };
-            if find_string(&snapshot, "campaign").as_deref() != Some(episode.campaign.as_str()) {
+            let pc = program_counter(&snapshot).unwrap_or_default();
+            if reconciling || pc == "reconciliation_required" {
+                if !matches_reconciliation(&episode, &pc, &snapshot) {
+                    self.event("reconciliation_mismatch", json!({"program_counter": pc}))?;
+                    return Ok("indeterminate".into());
+                }
+            } else if find_string(&snapshot, "campaign").as_deref()
+                != Some(episode.campaign.as_str())
+            {
                 return self.close(
                     "foreign_campaign",
                     json!({"found": find_string(&snapshot, "campaign")}),
                 );
             }
-            let pc = program_counter(&snapshot).unwrap_or_default();
             let plan = episode.plan.clone();
             let refused = |step: &str| format!("refused_at_{step}");
             match pc.as_str() {
@@ -1522,7 +1565,25 @@ impl Pass<'_> {
                     }
                 }
                 "reconciliation_required" => {
-                    return self.close("indeterminate", json!({}));
+                    if !reconciling {
+                        // Recovery after an interrupted dispatch can skip the
+                        // dispatched snapshot where we normally save the attempt.
+                        self.update(|e| {
+                            e.phase = pc.clone();
+                            e.attempt = snapshot["state"][&pc]["dispatch"]["custody"]["attempt"]
+                                .as_str()
+                                .map(str::to_owned);
+                        })?;
+                        self.event("reconciliation_required", json!({}))?;
+                    } else if !reconciled {
+                        // One Docket query per resumed pass. Re-read durable AG
+                        // status even if the recovery response was lost.
+                        reconciled = true;
+                        let recovered = self.external.ag_recover(&plan);
+                        self.step_event("recover", &recovered)?;
+                        continue;
+                    }
+                    return Ok("indeterminate".into());
                 }
                 "settled_observation_required" => {
                     let settlement = snapshot
