@@ -1213,7 +1213,23 @@ fn nightshift(context: &Context<'_>, input: &NightshiftInput, read: &mut InputsR
                     );
                 }
             }
-            Err(error) => report.fault("unreadable", InputStatus::Unavailable, &error),
+            Err(error) => {
+                report.fault("unreadable", InputStatus::Unavailable, &error);
+                read.reports.push(report);
+                // An unverifiable selected row cannot establish when a cycle closed.
+                push(
+                    context,
+                    read,
+                    "nightshift-recurrence-missing",
+                    "nightshift",
+                    Some(&input.label),
+                    &input.label,
+                    Observation::Unknown,
+                    &identity,
+                    "selected closed cycle could not be verified".into(),
+                );
+                return;
+            }
         }
     }
     read.reports.push(report);
@@ -1308,10 +1324,9 @@ fn newest_closed_cycle_at(path: &Path, now_ns: i128) -> Result<Option<ClosedCycl
         let (cycle_id, updated_at) = row.map_err(|error| error.to_string())?;
         let instant = parse_rfc3339(&updated_at)?;
         // The time parser silently truncates fractions beyond nanoseconds.
-        if updated_at
-            .split_once('.')
-            .is_some_and(|(_, fraction)| fraction.as_bytes().get(9).is_some_and(u8::is_ascii_digit))
-        {
+        if updated_at.split_once('.').is_some_and(|(_, fraction)| {
+            fraction.bytes().take_while(u8::is_ascii_digit).count() > 9
+        }) {
             return Err(format!(
                 "RFC3339 timestamp for {cycle_id} exceeds nanosecond precision"
             ));

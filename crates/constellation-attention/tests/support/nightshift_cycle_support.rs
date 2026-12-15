@@ -537,6 +537,20 @@ fn cycle_closing_during_pass_does_not_fall_back_from_row_snapshot_mismatch() {
     assert_eq!(causes(input), ["unreadable"]);
     assert_eq!(input["identity"]["cycle_id"], newest["cycle_id"]);
     assert_eq!(report["exit_code"], 3);
+    assert_eq!(recurrence(&report)["observation"], "unknown");
+}
+
+#[test]
+fn cycle_closing_during_pass_accepts_offset_with_short_fraction() {
+    let mut harness = Harness::new();
+    configure(&mut harness, Some(true));
+    insert(&harness, &cycle("condition-present"));
+    let newest = closed_at("current", "2026-07-27T15:00:30.1234-05:00");
+    insert(&harness, &newest);
+    let report = evaluate_fractional(&harness, "2026-07-27T20:00:30.500Z");
+    let input = nightshift_input(&report);
+    assert_eq!(input["status"], "ok", "{input}");
+    assert_eq!(input["identity"]["cycle_id"], newest["cycle_id"]);
 }
 
 #[test]
