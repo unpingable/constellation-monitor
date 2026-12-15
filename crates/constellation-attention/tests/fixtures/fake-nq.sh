@@ -64,7 +64,11 @@ while [ $# -gt 0 ]; do
 done
 if [ -e "$dir/crash" ]; then rm -f "$dir/crash"; kill -9 "$PPID"; sleep 2; exit 1; fi
 crash_after=false
-if [ -e "$dir/crash_after" ]; then rm -f "$dir/crash_after"; crash_after=true; fi
+# A nonempty crash_after targets a specific subcommand in a multi-route pass.
+if [ -e "$dir/crash_after" ] && { [ ! -s "$dir/crash_after" ] || [ "$(cat "$dir/crash_after")" = "$sub" ]; }; then
+  rm -f "$dir/crash_after"
+  crash_after=true
+fi
 if [ -e "$dir/command_error" ]; then echo "notification condition target_class is refused" >&2; exit 1; fi
 state=$(cat "$dir/next_state" 2>/dev/null || echo accepted)
 mkdir -p "$dir/records" "$dir/intents"
@@ -118,6 +122,8 @@ case "$sub" in
     original=$(grep -l "^$from " "$dir"/records/* | head -1)
     echo "$id $state" > "$dir/records/$event@${original##*@}"
     echo "resubmit $from $event $id $state" >> "$dir/calls.log"
+    if [ -e "$dir/lost_reply" ]; then exit 0; fi
+    if $crash_after; then kill -9 "$PPID"; sleep 2; exit 1; fi
     printf '{"delivery_state":"%s","notification_id":"%s","resubmitted_from":"%s"}\n' "$state" "$id" "$from"
     ;;
   *) echo "unexpected subcommand $sub" >&2; exit 64;;

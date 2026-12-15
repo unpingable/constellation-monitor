@@ -65,7 +65,6 @@ struct Planned {
     role: String,
     action: Action,
     operation: Operation,
-    retry_of: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -978,6 +977,7 @@ fn evaluate_locked(
                     route,
                     schema: schema.into(),
                     notification_id: None,
+                    retry_of: None,
                     outcome: "unknown".into(),
                     awaiting_result: true,
                     network: config.routes.delivers(schema),
@@ -991,7 +991,6 @@ fn evaluate_locked(
                 role,
                 action,
                 operation: Operation::Submit,
-                retry_of: None,
             });
         }
         for (role, last) in written {
@@ -1067,7 +1066,6 @@ fn evaluate_locked(
             let Some(action) = Action::parse(&last.action) else {
                 continue;
             };
-            let mut retry_of = None;
             // A v2 intent retained before intents carried `response_class`
             // (builds before 784df43) would be refused by NQ's PagerDuty
             // route on every retry. Render it again as a page under a new
@@ -1096,6 +1094,7 @@ fn evaluate_locked(
                 );
                 last.intent_file = file;
                 last.stable_event_id = stable_event_id;
+                last.retry_of = None;
                 last.notification_id = None;
                 (Operation::Submit, true)
             } else {
@@ -1152,17 +1151,17 @@ fn evaluate_locked(
                     }
                 };
                 let stable_event_id = intent::event_id(&snapshot.key, action, now);
-                retry_of = last.notification_id.clone();
+                let file = format!("{stable_event_id}.{role}.json");
                 if let Some(prior) = prior {
-                    let file = format!("{stable_event_id}.{role}.json");
                     write_atomic(
                         &intents_dir.join(&file),
                         &intent::canonical(&intent::with_event_id(&prior, &stable_event_id))?,
                     )?;
-                    last.intent_file = file;
                 }
+                // Never point a new event at the previous file or record.
+                last.intent_file = file;
                 last.stable_event_id = stable_event_id;
-                last.notification_id = None;
+                last.retry_of = last.notification_id.take();
             } else if options.dry_run {
                 // The dry run reads the real intent file but writes nothing beside it.
                 let source = state_dir.join("intents").join(&last.intent_file);
@@ -1180,12 +1179,7 @@ fn evaluate_locked(
                 condition_id: id.clone(),
                 role: role.clone(),
                 action,
-                operation: if operation == Operation::Resubmit && retry_of.is_none() {
-                    Operation::SubmitAgain
-                } else {
-                    operation
-                },
-                retry_of,
+                operation,
             });
         }
     }
@@ -1202,7 +1196,6 @@ fn evaluate_locked(
                 role: role.clone(),
                 action: Action::Trigger,
                 operation: Operation::SubmitBeforeResolve,
-                retry_of: None,
             });
         }
     }
@@ -1251,24 +1244,31 @@ fn evaluate_locked(
             &mut condition.last_intent
         };
         let last = slot.get_mut(&item.role).expect("planned intent");
+        let path = intents_dir.join(&last.intent_file);
+        // Prefer exact submit on recovery. Once NQ has the new event,
+        // it rejects resubmit from the superseded source. Without local
+        // bytes only that guarded resubmit can recover a pre-custody crash.
+        let operation = if last.schema == INTENT_V2 && last.retry_of.is_some() && !path.is_file() {
+            Operation::Resubmit
+        } else {
+            item.operation
+        };
         let (outcome, notification_id, error) = if options.dry_run {
             ("not_submitted".to_owned(), None, None)
         } else {
-            let result = match (item.operation, &item.retry_of) {
+            let result = match (operation, &last.retry_of) {
                 (Operation::Resubmit, Some(from)) => {
                     nq::resubmit(config, from, &last.stable_event_id)
                 }
                 _ if config.routes.local(&last.schema) => {
-                    nq::deliver_local(config, &intents_dir.join(&last.intent_file), &last.route)
+                    nq::deliver_local(config, &path, &last.route)
                 }
-                _ => nq::submit(config, &intents_dir.join(&last.intent_file), &last.route),
+                _ => nq::submit(config, &path, &last.route),
             };
             last.awaiting_result = false;
             last.outcome.clone_from(&result.outcome);
             last.at = now;
-            if result.notification_id.is_some() {
-                last.notification_id.clone_from(&result.notification_id);
-            }
+            last.notification_id.clone_from(&result.notification_id);
             (result.outcome, result.notification_id, result.error)
         };
         let last = last.clone();
@@ -1311,10 +1311,10 @@ fn evaluate_locked(
             route: last.route.clone(),
             schema: last.schema.clone(),
             action: item.action.as_str().into(),
-            operation: item.operation,
+            operation,
             stable_event_id: last.stable_event_id.clone(),
             transition_id: last.transition_id.clone(),
-            retry_of: item.retry_of.clone(),
+            retry_of: last.retry_of.clone(),
             intent_file: intents_dir.join(&last.intent_file).display().to_string(),
             outcome,
             notification_id,

@@ -10,11 +10,22 @@ use crate::registry::{RESEND_INTERVAL_SECONDS, RETRY_CAP_SECONDS};
 pub struct Retry {
     /// First attempt of this transition on this route, independent of retries.
     pub since: Option<i64>,
-    /// Number of new event identities issued after the original.
+    /// New event identities after the original, starting at the cap for v8.
     pub retries: u32,
 }
 
 impl Retry {
+    const CAPPED_STEP: u32 = 5;
+
+    /// v8 persisted only the latest attempt. Use its timestamp as the
+    /// earliest known failure and assume the backoff has already reached its cap.
+    pub(crate) fn legacy() -> Self {
+        Self {
+            since: None,
+            retries: Self::CAPPED_STEP,
+        }
+    }
+
     pub(crate) fn advance(&mut self, previous_at: i64, new_event: bool) {
         self.since.get_or_insert(previous_at);
         if new_event {
@@ -24,7 +35,7 @@ impl Retry {
 
     /// Stable jitter per attempt, so a new pass or restart cannot redraw the deadline.
     pub(crate) fn delay(&self, event: &str, route: &str) -> i64 {
-        let nominal = RESEND_INTERVAL_SECONDS << self.retries.min(5);
+        let nominal = RESEND_INTERVAL_SECONDS << self.retries.min(Self::CAPPED_STEP);
         let (min, max) = if nominal >= RETRY_CAP_SECONDS {
             (RETRY_CAP_SECONDS * 9 / 10, RETRY_CAP_SECONDS)
         } else {

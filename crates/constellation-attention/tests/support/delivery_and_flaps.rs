@@ -43,7 +43,7 @@ fn four_hour_outage_bounds_new_custody_per_route() {
     for role in ["page", "notice"] {
         let times = &attempts[role];
         assert!((7..=10).contains(&times.len()), "{role}: {times:?}");
-        assert!(times.windows(6).all(|six| six[5] - six[0] >= 3600));
+        assert!(times.windows(6).all(|six| six[5] - six[0] > 3600));
     }
 }
 
@@ -246,4 +246,149 @@ fn network_refusals_back_off_and_a_new_resolve_starts_fresh() {
     assert_eq!(intents(&settled).len(), 2);
     assert_eq!(settled["unresolved_deliveries"], json!([]));
     assert_eq!(settled["exit_code"], 0);
+}
+
+fn interrupt_retry(after_custody: bool) {
+    let harness = failing_routes("failed");
+    pass(&harness, 0);
+    let initial = &harness.state()["conditions"][UNKNOWN_ROOT]["last_intent"];
+    assert_eq!(initial["notice"]["notification_id"], "n1");
+    assert_eq!(initial["page"]["notification_id"], "n2");
+    harness.fake("next_state", "accepted");
+    if after_custody {
+        harness.fake("crash_after", "resubmit");
+    } else {
+        // Page resubmission can rely solely on NQ's retained failed record.
+        let file = initial["page"]["intent_file"].as_str().unwrap();
+        fs::remove_file(harness.path("state/intents").join(file)).unwrap();
+        harness.fake("crash", "");
+    }
+    let at = T0 + 660 + 900;
+    set(&harness, "root", ProjectedStateV1::Unknown, at);
+    assert_eq!(harness.evaluate_at(at, &[]).status.code(), None);
+    let plan = &harness.state()["conditions"][UNKNOWN_ROOT]["last_intent"];
+    let event = plan["page"]["stable_event_id"].as_str().unwrap();
+    assert_ne!(initial["page"]["stable_event_id"], event);
+    assert!(plan["page"]["notification_id"].is_null());
+    assert_eq!(harness.calls().len(), if after_custody { 4 } else { 2 });
+
+    let recovered = pass(&harness, 960);
+    pass(&harness, 4500);
+    let calls = harness.calls();
+    assert_eq!(calls.len(), if after_custody { 5 } else { 4 }, "{calls:?}");
+    assert_eq!(
+        calls[2],
+        format!("submit operations {event} n3 accepted new")
+    );
+    assert_eq!(calls[3], format!("resubmit n2 {event} n4 accepted"));
+    if after_custody {
+        assert_eq!(
+            calls[4],
+            format!("submit pagerduty-ops {event} n4 accepted existing")
+        );
+    }
+    assert_eq!(
+        fs::read_dir(harness.path("fake/records")).unwrap().count(),
+        4
+    );
+    let settled = &harness.state()["conditions"][UNKNOWN_ROOT]["last_intent"];
+    for (role, id) in [("notice", "n3"), ("page", "n4")] {
+        assert_eq!(settled[role]["stable_event_id"], event);
+        assert_eq!(settled[role]["notification_id"], id);
+        assert_eq!(settled[role]["retry"]["retries"], 1);
+    }
+    let page = recovered["intents"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        page["operation"],
+        if after_custody {
+            "submit_again"
+        } else {
+            "resubmit"
+        }
+    );
+    assert_eq!(page["retry_of"], "n2");
+    if !after_custody {
+        assert_eq!(recovered["intents"][0]["retry_of"], "n1");
+    }
+    assert_eq!(page["notification_id"], "n4");
+}
+
+#[test]
+fn interrupted_retry_before_custody_recovers_the_planned_event_without_local_page() {
+    interrupt_retry(false);
+}
+
+#[test]
+fn interrupted_retry_after_custody_reads_the_existing_record() {
+    interrupt_retry(true);
+}
+
+#[test]
+fn retry_without_an_answer_never_inherits_the_failed_record_id() {
+    let harness = failing_routes("failed");
+    pass(&harness, 0);
+    harness.fake("lost_reply", "");
+    let report = pass(&harness, 900);
+    assert_eq!(intents(&report).len(), 2);
+    for attempt in report["intents"].as_array().unwrap() {
+        let role = attempt["route_role"].as_str().unwrap();
+        let last = &harness.state()["conditions"][UNKNOWN_ROOT]["last_intent"][role];
+        assert_eq!(last["outcome"], "unknown");
+        assert!(last["notification_id"].is_null());
+        assert_eq!(last["stable_event_id"], attempt["stable_event_id"]);
+    }
+    pass(&harness, 4500);
+    assert_eq!(harness.calls().len(), 4);
+}
+
+#[test]
+fn v8_failed_routes_resume_at_the_cap_across_restarts() {
+    let harness = failing_routes("failed");
+    pass(&harness, 0);
+    let mut state = harness.state();
+    for role in ["page", "notice"] {
+        state["conditions"][UNKNOWN_ROOT]["last_intent"][role]
+            .as_object_mut()
+            .unwrap()
+            .remove("retry");
+    }
+    fs::write(
+        harness.path("state/state.json"),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+    for elapsed in [180, 3239, 3600, 6839, 7200] {
+        let report = pass(&harness, elapsed);
+        let expected = if elapsed % 3600 == 0 { 2 } else { 0 };
+        assert_eq!(intents(&report).len(), expected, "+{elapsed}");
+    }
+}
+
+#[test]
+fn v8_failed_digest_resumes_at_the_cap_until_day_change() {
+    let mut harness = Harness::new();
+    harness
+        .host_posture("root")
+        .raw("[digest]\nat_utc = \"00:00\"\n");
+    harness.fake("next_state", "failed");
+    set(&harness, "root", ProjectedStateV1::Healthy, T0);
+    harness.evaluate(T0);
+    let path = harness.path("state/digest.json");
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for field in ["retry", "route"] {
+        record.as_object_mut().unwrap().remove(field);
+    }
+    fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+    for (elapsed, count) in [
+        (3239, 1),
+        (3600, 2),
+        (6839, 2),
+        (7200, 3),
+        (43200, 4),
+        (43350, 5),
+    ] {
+        set(&harness, "root", ProjectedStateV1::Healthy, T0 + elapsed);
+        harness.evaluate(T0 + elapsed);
+        assert_eq!(harness.calls().len(), count, "+{elapsed}");
+    }
 }

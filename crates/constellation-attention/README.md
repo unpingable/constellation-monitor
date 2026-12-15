@@ -59,10 +59,20 @@ the deadline can send. The first five gaps total at least 3,720 seconds, so
 transition on one route, including the original. Once capped, at most two
 fit in a rolling hour. New triggers and resolves have separate identities
 and start their own schedules. The daily digest uses the same backoff within
-one UTC day.
+one UTC day. On upgrade, a v8 route or digest with no retry history starts
+at the capped delay measured from its last attempt. The bound covers records
+created by v9. A window spanning the upgrade can still contain older records
+created at v8's faster cadence.
 
-An interrupted write-ahead submission can replay its exact event through
-NQ's idempotent submit operation. An explicit pending or unknown outcome,
+Before a route retry, Attention saves the planned event and its source
+record in `retry_of`. Only the answer for the planned event can supply its
+`notification_id`. After interruption, Attention submits the same bytes
+to recover that event through NQ. If the local page file is missing, it
+uses NQ's guarded resubmit with the saved source and planned event ID.
+NQ refuses a superseded source. If this happens after custody and the
+file is unavailable, reconcile the planned event in NQ.
+
+An explicit pending or unknown outcome,
 including a timeout with no record ID, never starts another dispatch.
 Network-disabled qualification refusals remain quiet. Provider acceptance
 does not prove human receipt.
@@ -85,6 +95,22 @@ the latest three recovery times. Unknown and suspended observations do not
 count as recoveries. Continuous outages still use the ordinary page rule.
 The notice follows normal 120-second clear confirmation. Disabling
 `service-down` also disables this derived rule.
+
+## Required steps before rollback to registry v8
+
+Stop scheduled passes and preserve the entire v9 state directory. Disable
+the digest by removing the `[digest]` table from the rollback configuration
+**before the first v8 pass**. Keep it disabled until outstanding attempts
+have been reconciled in NQ and a new UTC digest day begins. Deleting
+`digest.json` makes a fresh digest due. The v8 reader accepts v9 digest
+fields, but v8 sends another event after 900 seconds even for a pending
+or unknown result. A malformed digest can cause an immediate resend.
+
+The v8 binary rejects route state containing v9 fields such as `retry`.
+Restore a compatible pre-upgrade state and configuration only after
+reconciling intervening transitions and delivery records with NQ. If
+continuity cannot be established, keep v8 stopped. Clearing the state or
+stripping fields can replay notifications.
 
 ## Page conformance
 

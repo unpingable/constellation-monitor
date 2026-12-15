@@ -75,7 +75,11 @@ pub struct LastIntent {
     pub action: String,
     pub route: String,
     pub schema: String,
-    /// NQ's record id once NQ has answered.
+    /// Previous failure that produced this retry. With a v2 page this
+    /// identifies the NQ source even if there are no local intent bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of: Option<String>,
+    /// NQ's answer for this event alone.
     pub notification_id: Option<String>,
     /// `unknown` until NQ answers; then NQ's `delivery_state`, or
     /// `command_error` when NQ refused the command before custody.
@@ -89,7 +93,7 @@ pub struct LastIntent {
     pub network: bool,
     /// Unix seconds of the latest submission attempt.
     pub at: i64,
-    #[serde(default)]
+    #[serde(default = "crate::delivery::Retry::legacy")]
     pub retry: crate::delivery::Retry,
     /// Intent file (relative to the state directory) holding the exact bytes.
     pub intent_file: String,

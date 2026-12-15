@@ -48,7 +48,7 @@ pub struct Record {
     pub outcome: String,
     pub network: bool,
     pub notification_id: Option<String>,
-    #[serde(default)]
+    #[serde(default = "Retry::legacy")]
     pub retry: Retry,
     #[serde(default)]
     pub route: String,
