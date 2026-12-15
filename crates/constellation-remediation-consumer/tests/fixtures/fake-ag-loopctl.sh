@@ -52,6 +52,7 @@ snapshot() {
     reconciliation_required) body="{\"dispatch\":{\"authorized\":{\"issuance\":{\"key\":$k}},\"custody\":{\"issuance\":\"$ISS\",\"attempt\":\"$ATT\"}}}";;
     settled_observation_required)
       if [ -e "$dir/wrong_attempt" ]; then local ATT="$D0"; fi
+      if [ -e "$dir/wrong_issuance" ]; then local ISS="$D0"; fi
       body="{\"dispatch\":{\"authorized\":{\"issuance\":{\"key\":$k}}},\"settlement\":{\"attempt\":\"$ATT\",\"issuance\":\"$ISS\",\"outcome\":\"$(get outcome)\",\"settled_at_unix_ms\":$(get settled_at),\"settlement\":\"$SET\"}}";;
     completed) body="{\"meta\":{\"key\":$(key "$(get cont)")}}";;
     *) echo "fake has no state $pc" >&2; exit 70;;

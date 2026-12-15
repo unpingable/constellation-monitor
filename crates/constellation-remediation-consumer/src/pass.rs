@@ -1417,7 +1417,13 @@ impl Pass<'_> {
                 }
             };
             let pc = program_counter(&snapshot).unwrap_or_default();
-            if reconciling || pc == "reconciliation_required" {
+            // AG can settle between passes before we ever see reconciliation.
+            if reconciling
+                || matches!(
+                    pc.as_str(),
+                    "reconciliation_required" | "settled_observation_required"
+                )
+            {
                 if !matches_reconciliation(&episode, &pc, &snapshot) {
                     self.event("reconciliation_mismatch", json!({"program_counter": pc}))?;
                     return Ok("indeterminate".into());
@@ -1586,33 +1592,15 @@ impl Pass<'_> {
                     return Ok("indeterminate".into());
                 }
                 "settled_observation_required" => {
-                    let settlement = snapshot
-                        .pointer("/state/settled_observation_required/settlement")
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    let outcome = settlement
-                        .get("outcome")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
+                    let settlement = &snapshot["state"][&pc]["settlement"];
+                    let outcome = settlement["outcome"].as_str().unwrap_or_default();
                     if episode.settlement.is_none() {
-                        let text = |name: &str| {
-                            settlement
-                                .get(name)
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                        };
-                        let (id, attempt, issuance) =
-                            (text("settlement"), text("attempt"), text("issuance"));
-                        let settled_at = settlement
-                            .get("settled_at_unix_ms")
-                            .and_then(Value::as_u64)
-                            .unwrap_or_else(|| self.now());
                         self.update(|e| {
-                            e.settled_at_unix_ms = Some(settled_at);
-                            e.settlement = id;
-                            e.attempt = attempt.or(e.attempt.take());
-                            e.issuance = issuance.or(e.issuance.take());
+                            e.settled_at_unix_ms = settlement["settled_at_unix_ms"].as_u64();
+                            e.settlement = settlement["settlement"].as_str().map(str::to_owned);
+                            if e.attempt.is_none() {
+                                e.attempt = settlement["attempt"].as_str().map(str::to_owned);
+                            }
                         })?;
                         self.event("settled", json!({"outcome": outcome}))?;
                     }

@@ -640,6 +640,124 @@ fn prestate_selects_the_enrolled_plan() {
 }
 
 #[test]
+fn direct_settlement_must_match_the_dispatched_episode() {
+    let harness = Harness::new();
+    harness.control("dispatch_outcome", "pending");
+    assert_eq!(harness.result(), "pending");
+    let original = harness.state()["active"].clone();
+    assert_eq!(original["phase"], "driving");
+    assert_eq!(original["dispatch_started"], true);
+    assert!(original["issuance"].is_string() && original["attempt"].is_string());
+    let db = harness.path("campaign/active.sqlite.d");
+    assert_eq!(fs::read_to_string(db.join("pc")).unwrap(), "dispatched");
+    let recoveries = harness.count("ag recover");
+
+    // AG settles between passes. The consumer never saw reconciliation_required.
+    fs::write(db.join("outcome"), "success").unwrap();
+    fs::write(db.join("settled_at"), ((now_s() - 60) * 1000).to_string()).unwrap();
+    fs::write(db.join("pc"), "settled_observation_required").unwrap();
+    let reject = || {
+        assert_eq!(harness.result(), "indeterminate");
+        assert_eq!(harness.state()["active"], original);
+        assert!(harness.closed_outcomes().is_empty());
+        assert!(harness.events("settled").is_empty());
+        assert_eq!(harness.count("ag continue"), 0);
+        assert_eq!(harness.count("ag complete"), 0);
+    };
+    for control in ["wrong_attempt", "wrong_issuance"] {
+        harness.control(control, "");
+        reject();
+        fs::remove_file(harness.path("fake").join(control)).unwrap();
+    }
+    for key in ["occurrence", "campaign"] {
+        fs::write(db.join(key), "another").unwrap();
+        reject();
+        fs::write(db.join(key), original[key].as_str().unwrap()).unwrap();
+    }
+    assert_eq!(harness.events("reconciliation_mismatch").len(), 4);
+
+    assert_eq!(harness.result(), "completed");
+    assert_eq!(harness.result(), "abstained");
+    assert_eq!(harness.closed_outcomes(), ["completed"]);
+    let closed = &harness.state()["closed"][0];
+    for key in ["episode", "campaign", "occurrence", "issuance", "attempt"] {
+        assert_eq!(closed[key], original[key]);
+    }
+    assert!(harness.events("reconciliation_required").is_empty());
+    assert_eq!(harness.count("ag recover"), recoveries);
+    assert_eq!(harness.events("settled").len(), 1);
+    assert_eq!(harness.events("postcondition").len(), 1);
+    for call in [
+        "ag init",
+        "ag authorize",
+        "ag dispatch",
+        "ag continue",
+        "ag complete",
+    ] {
+        assert_eq!(harness.count(call), 1, "{call}");
+    }
+    assert_eq!(harness.effects(), 1);
+}
+
+#[test]
+fn reconciliation_preserves_preexisting_closed_episodes() {
+    use constellation_remediation_consumer::store::{Episode, State};
+
+    let harness = Harness::new();
+    let mut state = State::default();
+    // Include a legacy episode closed as indeterminate before recovery was resumable.
+    for (index, outcome) in ["completed", "indeterminate"].into_iter().enumerate() {
+        state.closed.push(Episode {
+            episode: format!("previous-{index}"),
+            condition_id: CONDITION.into(),
+            campaign: format!("campaign-{index}"),
+            occurrence: format!("occurrence-{index}"),
+            phase: "driving".into(),
+            dispatch_started: true,
+            issuance: Some(format!("issuance-{index}")),
+            attempt: Some(format!("attempt-{index}")),
+            settlement: (outcome == "completed").then(|| "previous-settlement".into()),
+            outcome: Some(outcome.into()),
+            closed_at_unix_ms: Some(1000 + index as u64),
+            ..Episode::default()
+        });
+    }
+    let dir = harness.path("state");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+    let history = harness.state()["closed"].clone();
+
+    harness.control("dispatch_outcome", "indeterminate");
+    assert_eq!(harness.result(), "indeterminate");
+    assert_eq!(harness.state()["closed"], history);
+    let active = harness.state()["active"].clone();
+    assert_eq!(active["phase"], "reconciliation_required");
+    let recoveries = harness.count("ag recover");
+    assert_eq!(harness.result(), "indeterminate");
+    assert_eq!(harness.state()["closed"], history);
+    assert_eq!(harness.state()["active"], active);
+
+    harness.control("dispatch_outcome", "success");
+    assert_eq!(harness.result(), "completed");
+    let closed = harness.state()["closed"].clone();
+    assert_eq!(
+        &closed.as_array().unwrap()[..2],
+        history.as_array().unwrap()
+    );
+    assert_eq!(closed[2]["episode"], active["episode"]);
+    assert_eq!(
+        harness.closed_outcomes(),
+        ["completed", "indeterminate", "completed"]
+    );
+    assert_eq!(harness.result(), "abstained");
+    assert_eq!(harness.state()["closed"], closed);
+    assert_eq!(harness.count("ag recover"), recoveries + 2);
+    assert_eq!(harness.count("ag dispatch"), 1);
+    assert_eq!(harness.effects(), 1);
+}
+
+#[test]
 fn indeterminate_dispatch_consumes_later_settlement_on_the_next_pass() {
     let harness = Harness::new();
     harness.control("dispatch_outcome", "indeterminate");

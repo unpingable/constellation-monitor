@@ -78,8 +78,8 @@ pub struct Episode {
     pub settlement: Option<String>,
     pub continuation_occurrence: Option<String>,
     pub collect_requested: bool,
-    /// Docket's settlement time (AG's settlement record), or when the
-    /// consumer first saw the settlement if AG did not carry it.
+    /// Docket's settlement time from AG. Older records may carry the
+    /// consumer's first observation time instead.
     #[serde(default)]
     pub settled_at_unix_ms: Option<u64>,
     pub outcome: Option<String>,
