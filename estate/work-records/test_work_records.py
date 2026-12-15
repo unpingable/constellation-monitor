@@ -55,6 +55,280 @@ def work_configuration(sources):
     }
 
 
+def record_source(directory, axis, state, age=0, lifetime=600, **fields):
+    path = directory / f'{axis}.json'
+    path.write_text(json.dumps({
+        'subject': 'demo', 'state': state, 'at': monitor.iso(NOW - timedelta(seconds=age)), **fields,
+    }))
+    return {'format': 'record-json', 'path': path.name, 'source_max_age_seconds': lifetime,
+            'options': {'axis': axis, 'subject': 'demo'}}
+
+
+def collect(directory, sources, at=NOW, **options):
+    configuration = work_configuration(sources)
+    configuration['concerns']['test'].update(options)
+    document = monitor.check(work_manifest(), configuration, directory, at, True)
+    observation = document['concerns'][0]['observation']
+    metrics = list(monitor.prometheus(document, at))
+    states = {line.split('finding="')[1].split('"')[0]: int(line.split()[-1])
+              for line in metrics if line.startswith('constellation_work_record_state{')}
+    return observation, states
+
+
+@pytest.mark.parametrize('adapter', ['record-json', 'mapped-json', 'gate-json'])
+def test_receipt_clock_bounds_recovery_even_after_recapture(tmp_path, adapter):
+    source = record_source(tmp_path, 'consumption', 'ACCEPTED')
+    source['format'] = adapter
+    if adapter == 'mapped-json':
+        source['options'] = {'axis': 'consumption', 'match': {'/subject': 'demo'}, 'timestamp': '/at',
+                             'outcome': '/state', 'outcomes': {'ACCEPTED': 'ACCEPTED'}}
+    if adapter == 'gate-json':
+        source['options'] = {'gate_id': 'import', 'head': 'v2', 'base': 'v1'}
+    for age in (79200, 599, 30):
+        stamp = monitor.iso(NOW - timedelta(seconds=age))
+        payload = {'subject': 'demo', 'at': stamp, 'state': 'ACCEPTED'}
+        if adapter == 'gate-json':
+            payload = {'time': stamp, 'head': 'v2', 'base': 'v1',
+                       'gates': [{'id': 'import', 'outcome': 'OK', 'rc': 0}]}
+        (tmp_path / source['path']).write_text(json.dumps(payload))
+        for captured in (None, monitor.iso(NOW)):
+            source['captured_at'] = captured
+            observation, states = collect(tmp_path, {'consumption': source})
+            receipt = observation['facts']['records']['consumption']
+            assert receipt['at'] == stamp
+            if age == 79200:
+                assert (receipt['quality'], receipt['source_age_seconds']) == ('STALE', 79200)
+                assert (receipt['state'], receipt['last_state']) == ('UNKNOWN', 'ACCEPTED')
+                assert observation['valid_for_seconds'] == 0
+                assert (states['consumer_refused'], states['observation_stale']) == (3, 1)
+            else:
+                assert (receipt['quality'], receipt['source_age_seconds']) == ('CURRENT', age)
+                assert observation['valid_for_seconds'] == (1 if age == 599 else 180)
+                assert (states['consumer_refused'], states['observation_stale']) == (0, 0)
+
+
+@pytest.mark.parametrize('axis', ['slot', 'consumption'])
+def test_timestamped_unknown_cannot_clear_freshness_with_healthy_storage(tmp_path, axis):
+    if axis == 'slot':
+        (tmp_path / 'lease').write_text(json.dumps({'lease': 'test', 'at': monitor.iso(NOW),
+                                                    'event': 'launched'}))
+        source = {'format': 'lease-jsonl', 'path': 'lease', 'options': {'lease': 'test'}}
+    else:
+        source = record_source(tmp_path, axis, 'pending')
+        source.update(format='mapped-json', options={
+            'axis': axis, 'match': {'/subject': 'demo'}, 'timestamp': '/at', 'outcome': '/state',
+            'outcomes': {'imported': 'ACCEPTED'},
+        })
+    (tmp_path / 'storage').write_text(json.dumps({'samples': [{
+        'at': monitor.iso(NOW), 'total_bytes': 100 * 2**30, 'free_bytes': 80 * 2**30,
+    }]}))
+    storage = {'format': 'capacity-json', 'path': 'storage',
+               'options': {'min_free_gib': 10, 'max_used_percent': 90}}
+    observation, states = collect(tmp_path, {axis: source, 'storage': storage})
+    assert states['observation_stale'] == 1
+    assert states['storage_headroom'] == 0
+    assert states['slot_overrun' if axis == 'slot' else 'consumer_refused'] == 3
+    assert observation['local_state'] == 'FINDING'
+    assert observation['facts']['records'][axis]['quality'] == 'UNAVAILABLE'
+
+
+@pytest.mark.parametrize('change', ['expiry', 'disappearance', 'deadline'])
+def test_owner_recovery_requires_current_disagreement_evidence(tmp_path, change):
+    board = tmp_path / 'ready.tsv'
+    board.write_text('work\tRUNNING\ta\tb\tc\td\te\n')
+    stamp = (NOW - timedelta(seconds=119)).timestamp()
+    os.utime(board, (stamp, stamp))
+    sources = {'board': {'format': 'ready-tsv', 'path': board.name, 'source_max_age_seconds': 120,
+                         'options': {'row': 'work'}},
+               'completion': record_source(tmp_path, 'completion', 'COMPLETED', 119),
+               'dependency': record_source(tmp_path, 'dependency', 'CLEAR')}
+    observation, states = collect(tmp_path, sources, board_grace_seconds=60)
+    assert (states['board_disagrees'], states['owner_unknown']) == (1, 1)
+    if change == 'deadline':
+        assert observation['facts']['finding_expires_at']['owner_unknown'] == '2026-12-14T10:45:01Z'
+    if change == 'disappearance':
+        board.write_text('other\tRUNNING\ta\tb\tc\td\te\n')
+        os.utime(board, (stamp, stamp))
+    at = NOW if change == 'disappearance' else NOW + timedelta(seconds=2)
+    _, states = collect(tmp_path, sources, at, board_grace_seconds=60)
+    assert (states['board_disagrees'], states['owner_unknown'], states['observation_stale']) == (3, 3, 1)
+    sources['dependency'] = record_source(tmp_path, 'dependency', 'CLEAR', owner='steward')
+    _, states = collect(tmp_path, sources, at, board_grace_seconds=60)
+    assert states['owner_unknown'] == 0
+
+
+@pytest.mark.parametrize('execution,finding', [('LIVE', 'progress_stale'), ('ABSENT', 'abandoned_suspected')])
+def test_wait_suppression_expires_with_dependency(tmp_path, execution, finding):
+    sources = {'execution': record_source(tmp_path, 'execution', execution),
+               'dependency': record_source(tmp_path, 'dependency', 'WAITING', lifetime=1, wait_on='build'),
+               'progress': record_source(tmp_path, 'progress', 'RUNNING', 100)}
+    observation, states = collect(tmp_path, sources, progress_seconds=60)
+    assert states[finding] == 0
+    assert observation['facts']['finding_expires_at'][finding] == '2026-12-14T10:45:01Z'
+    _, states = collect(tmp_path, sources, NOW + timedelta(seconds=2), progress_seconds=60)
+    assert states[finding] == 3
+    sources['dependency'] = record_source(tmp_path, 'dependency', 'CLEAR')
+    _, states = collect(tmp_path, sources, progress_seconds=60)
+    assert states[finding] == 1
+
+
+def test_direct_result_failure_survives_expired_auxiliary(tmp_path):
+    (tmp_path / 'result').write_text('witness')
+    stamp = NOW.timestamp()
+    os.utime(tmp_path / 'result', (stamp, stamp))
+    sources = {'completion': record_source(tmp_path, 'completion', 'RESULT_UNPROVEN', 10),
+               'auxiliary': {'format': 'file-mtime', 'path': 'result', 'options': {'state': 'PRESENT'},
+                             'captured_at': monitor.iso(NOW - timedelta(seconds=601)),
+                             'source_max_age_seconds': 600}}
+    observation, states = collect(tmp_path, sources, require_result=True)
+    assert states['result_unproven'] == states['observation_stale'] == 1
+    assert observation['facts']['finding_expires_at']['result_unproven'] == '2026-12-14T10:48:00Z'
+    sources['completion'] = record_source(tmp_path, 'completion', 'COMPLETED', 10)
+    _, states = collect(tmp_path, sources, require_result=True)
+    assert states['result_unproven'] == 3
+    _, states = collect(tmp_path, sources, require_result=False)
+    assert states['result_unproven'] == 0
+
+
+def test_publication_and_owner_follow_independent_refusal(tmp_path):
+    sources = {'completion': record_source(tmp_path, 'completion', 'COMPLETED', 601),
+               'publication': record_source(tmp_path, 'publication', 'MISSING', checks={'artifact': 'MISSING'}),
+               'consumption': record_source(tmp_path, 'consumption', 'REFUSED', lifetime=5),
+               'dependency': record_source(tmp_path, 'dependency', 'CLEAR')}
+    sources['publication']['options']['required'] = ['artifact']
+    observation, states = collect(tmp_path, sources)
+    for finding in ('publication_missing', 'owner_unknown'):
+        assert states[finding] == 1
+        assert observation['facts']['finding_expires_at'][finding] == '2026-12-14T10:45:05Z'
+    _, states = collect(tmp_path, sources, NOW + timedelta(seconds=6))
+    assert states['owner_unknown'] == states['publication_missing'] == 3
+
+
+def test_completion_lifetime_must_leave_a_disagreement_window(tmp_path):
+    sources = {'completion': record_source(tmp_path, 'completion', 'COMPLETED', lifetime=900),
+               'board': {'format': 'ready-tsv', 'path': 'ready', 'source_max_age_seconds': 1800,
+                         'options': {'row': 'work'}}}
+    observation, states = collect(tmp_path, sources)
+    assert observation['local_state'] == 'UNKNOWN'
+    assert 'board_grace_seconds' in observation['reason']
+    assert states['board_disagrees'] == 3
+
+
+def test_generated_rules_use_evidence_for_each_decision(tmp_path):
+    # Use the actual collector export. Query it again without a second acquisition.
+    (tmp_path / 'aux').write_text('sample')
+    stamp = (NOW - timedelta(seconds=601)).timestamp()
+    os.utime(tmp_path / 'aux', (stamp, stamp))
+    (tmp_path / 'slot').write_text(json.dumps({'at': monitor.iso(NOW), 'event': 'launched', 'lease': 'test'}))
+    sources = {
+        'consumption': record_source(tmp_path, 'consumption', 'ACCEPTED', 79200),
+        'completion': record_source(tmp_path, 'completion', 'RESULT_UNPROVEN', 10),
+        'auxiliary': {'format': 'file-mtime', 'path': 'aux', 'options': {'state': 'PRESENT'},
+                      'captured_at': monitor.iso(NOW - timedelta(seconds=601)), 'source_max_age_seconds': 600},
+        'slot': {'format': 'lease-jsonl', 'path': 'slot', 'options': {'lease': 'test'}},
+        'dependency': record_source(tmp_path, 'dependency', 'OWED', lifetime=1),
+    }
+    configuration = work_configuration(sources)
+    configuration['concerns']['test']['require_result'] = True
+    document = monitor.check(work_manifest(), configuration, tmp_path, NOW, True)
+    lines = [line.replace('{', '{site="example",job="node",instance="shared:9100",', 1)
+             for line in monitor.prometheus(document, NOW)]
+    corpus = ''.join(f'{line} {int(NOW.timestamp() * 1000)}\n' for line in lines)
+    group, = monitor.rules(document, configuration)['groups']
+    rules = {rule['annotations']['summary'].split(' ', 1)[1].replace(' ', '_'): rule['expr']
+             for rule in group['rules']}
+    with promql_engine(tmp_path) as url:
+        assert engine_request(url + '/api/v1/import/prometheus', corpus.encode())[0] == 204
+        assert engine_request(url + '/internal/force_flush', b'')[0] == 200
+        for finding, codes in {'result_unproven': (1, 1), 'owner_unknown': (1, 3),
+                               'consumer_refused': (3, 3), 'slot_overrun': (3, 3),
+                               'observation_stale': (1, 1)}.items():
+            for seconds, code in zip((0, 2), codes):
+                assert_engine_result(engine_query(url, rules[finding], NOW + timedelta(seconds=seconds)), code)
+
+
+def test_independent_suppression_uses_longest_current_witness(tmp_path):
+    sources = {'execution': record_source(tmp_path, 'execution', 'LIVE'),
+               'progress': record_source(tmp_path, 'progress', 'RUNNING', 100),
+               'dependency': record_source(tmp_path, 'dependency', 'WAITING', lifetime=1, wait_on='build'),
+               'completion': record_source(tmp_path, 'completion', 'COMPLETED', lifetime=15)}
+    observation, states = collect(tmp_path, sources, progress_seconds=60)
+    assert states['progress_stale'] == 0
+    assert observation['facts']['finding_expires_at']['progress_stale'] == '2026-12-14T10:45:15Z'
+    _, states = collect(tmp_path, sources, NOW + timedelta(seconds=16), progress_seconds=60)
+    assert states['progress_stale'] == 3
+
+
+def test_missing_gate_cannot_clear_revision_mismatch(tmp_path):
+    (tmp_path / 'gate').write_text(json.dumps({
+        'time': monitor.iso(NOW), 'head': 'v2', 'base': 'v1',
+        'gates': [{'id': 'import', 'outcome': 'OK', 'rc': 0}],
+    }))
+    sources = {'consumption': {'format': 'gate-json', 'path': 'gate', 'source_max_age_seconds': 1,
+                               'options': {'head': 'v2', 'base': 'v1', 'gate_id': 'import'}},
+               'dependency': record_source(tmp_path, 'dependency', 'OWED', owner='steward', revision='v1')}
+    sources['dependency']['options']['revision'] = 'v1'
+    observation, states = collect(tmp_path, sources)
+    assert states['owner_unknown'] == 1
+    assert observation['facts']['finding_expires_at']['owner_unknown'] == '2026-12-14T10:45:01Z'
+    _, states = collect(tmp_path, sources, NOW + timedelta(seconds=2))
+    assert states['owner_unknown'] == 3
+
+
+@pytest.mark.parametrize('change,quality', [('future', 'CONTRADICTORY'), ('wrong-subject', 'REFUSED')])
+def test_unusable_receipt_names_reason_and_suppresses_payload(tmp_path, change, quality):
+    source = record_source(tmp_path, 'consumption', 'ACCEPTED', -3600 if change == 'future' else 10)
+    if change == 'wrong-subject':
+        source['options']['subject'] = 'other'
+    observation, states = collect(tmp_path, {'consumption': source})
+    row = observation['facts']['records']['consumption']
+    assert row['quality'] == quality
+    assert row['reason'] and row['state'] == 'UNKNOWN' and 'last_state' not in row
+    assert (states['observation_stale'], states['consumer_refused']) == (1, 3)
+
+
+@pytest.mark.parametrize('finding', ['action_overdue', 'progress_stale', 'board_disagrees'])
+def test_clear_expires_when_time_can_change_the_decision(tmp_path, finding):
+    sources = {'dependency': record_source(tmp_path, 'dependency', 'OWED', due_at='2026-12-14T10:45:01Z')}
+    if finding == 'progress_stale':
+        sources.update(execution=record_source(tmp_path, 'execution', 'LIVE'),
+                       progress=record_source(tmp_path, 'progress', 'RUNNING', 59))
+    if finding == 'board_disagrees':
+        sources.update(board=record_source(tmp_path, 'board', 'RUNNING', 59),
+                       completion=record_source(tmp_path, 'completion', 'COMPLETED', 65))
+    observation, states = collect(tmp_path, sources, progress_seconds=60, board_grace_seconds=60)
+    assert states[finding] == 0
+    assert observation['facts']['finding_expires_at'][finding] == '2026-12-14T10:45:01Z'
+    _, states = collect(tmp_path, sources, NOW + timedelta(seconds=1), progress_seconds=60, board_grace_seconds=60)
+    assert states[finding] == 1
+
+
+def test_missing_required_witness_does_not_report_healthy_completion(tmp_path):
+    sources = {'completion': record_source(tmp_path, 'completion', 'COMPLETED')}
+    observation, states = collect(tmp_path, sources, require_result=True)
+    assert states['result_unproven'] == 3
+    assert states['observation_stale'] == 1
+    assert observation['local_state'] == 'FINDING'
+
+
+def test_owed_without_due_time_is_not_evidence_of_timeliness(tmp_path):
+    sources = {'dependency': record_source(tmp_path, 'dependency', 'OWED', owner='lead')}
+    _, states = collect(tmp_path, sources)
+    assert states['action_overdue'] == 3
+    assert states['owner_unknown'] == 0
+
+
+def test_handback_supports_disagreement_only_until_its_own_expiry(tmp_path):
+    sources = {'board': record_source(tmp_path, 'board', 'RUNNING', 119),
+               'handback': record_source(tmp_path, 'handback', 'COMPLETED', 119, lifetime=120),
+               'dependency': record_source(tmp_path, 'dependency', 'CLEAR')}
+    observation, states = collect(tmp_path, sources, board_grace_seconds=60)
+    assert states['board_disagrees'] == states['owner_unknown'] == 1
+    assert observation['facts']['finding_expires_at']['owner_unknown'] == '2026-12-14T10:45:01Z'
+    _, states = collect(tmp_path, sources, NOW + timedelta(seconds=2), board_grace_seconds=60)
+    assert states['board_disagrees'] == states['owner_unknown'] == 3
+
+
 def test_board_disagreement_requires_compatible_current_sources(tmp_path):
     board = tmp_path / 'ready.tsv'
     board.write_text('work\tRUNNING\ta\tb\tc\td\te\n')
@@ -79,6 +353,7 @@ def test_board_disagreement_requires_compatible_current_sources(tmp_path):
         assert 'READY source lifetime must exceed board_grace_seconds' in observation['reason']
         assert 'source_max_age_seconds' in observation['reason']
 
+    sources['completion']['source_max_age_seconds'] = 1800
     sources['board']['source_max_age_seconds'] = 1800
     spec = work_configuration(sources)['concerns']['test']
     early = monitor.facts(spec, tmp_path, NOW - timedelta(seconds=1), True)
@@ -132,6 +407,7 @@ def test_incompatible_ready_concern_does_not_abort_other_concerns(tmp_path):
 
     metrics = '\n'.join(monitor.prometheus(document, NOW))
     assert 'concern="test",finding="observation_stale"} 1' in metrics
+    assert 'concern="test",finding="board_disagrees"} 3' in metrics
     assert 'concern="healthy",finding="observation_stale"} 0' in metrics
     assert 'concern="healthy",finding="storage_headroom"} 0' in metrics
     group, = monitor.rules(document, configuration)['groups']

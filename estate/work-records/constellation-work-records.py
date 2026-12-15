@@ -12,6 +12,7 @@ import re
 import stat
 import sys
 import tempfile
+from typing import NamedTuple
 
 UTC = timezone.utc
 UNKNOWN = "UNKNOWN"
@@ -179,7 +180,7 @@ def ready(config, text, stamp, now, replay):
             raise ValueError("invalid or duplicate READY row")
         rows[keys[0]] = keys
     row = rows.get(config["row"])
-    if not row or stamp > now:
+    if not row:
         return observation(UNKNOWN, None)
     return observation(BOARD.get(row[1], UNKNOWN), stamp, by_state={
         key: sum(1 for row in rows.values() if row[1] == key) for key in sorted(BOARD)
@@ -189,8 +190,8 @@ def ready(config, text, stamp, now, replay):
 def gate(config, text, stamp, now, replay):
     receipt = json.loads(text)
     when = clock(receipt["time"])
-    if when > now or receipt["head"] != config["head"] or receipt["base"] != config["base"]:
-        return observation(UNKNOWN, None)
+    if receipt["head"] != config["head"] or receipt["base"] != config["base"]:
+        return observation(UNKNOWN, None, quality="REFUSED", reason="gate revision mismatch")
     rows = [row for row in receipt["gates"] if row["id"] == config["gate_id"]]
     if len(rows) != 1:
         return observation(UNKNOWN, None)
@@ -206,11 +207,11 @@ def gate(config, text, stamp, now, replay):
 def structured(config, text, stamp, now, replay):
     payload = json.loads(text)
     at = clock(payload["at"])
-    if at > now or payload.get("subject") != config["subject"]:
-        return observation(UNKNOWN, None)
+    if payload.get("subject") != config["subject"]:
+        return observation(UNKNOWN, None, quality="REFUSED", reason="subject mismatch")
     expected = config.get("revision")
     if expected is not None and payload.get("revision") != expected:
-        return observation(UNKNOWN, None)
+        return observation(UNKNOWN, None, quality="REFUSED", reason="revision mismatch")
     axis = config["axis"]
     state = payload.get("state", UNKNOWN)
     if state not in STATE_VALUES.get(axis, {UNKNOWN, "QUEUED", "RUNNING", "WAITING", "COMPLETED", "FAILED"}):
@@ -262,10 +263,8 @@ def mapped_receipt(config, text, stamp, now, replay):
         return value
 
     if not config["match"] or any(field(pointer) != value for pointer, value in config["match"].items()):
-        return observation(UNKNOWN, None)
+        return observation(UNKNOWN, None, quality="REFUSED", reason="receipt binding mismatch")
     at = clock(field(config["timestamp"]))
-    if at > now:
-        return observation(UNKNOWN, None)
     state = config["outcomes"].get(field(config["outcome"]), UNKNOWN)
     if state not in STATE_VALUES[config["axis"]]:
         raise ValueError("invalid mapped outcome")
@@ -386,39 +385,44 @@ def acquire(spec, directory, now, replay):
     if not TOKEN.fullmatch(label):
         raise ValueError("invalid source identity")
     try:
-        text, stamp = read(directory / spec["path"])
         captured = clock(transport) if transport else now
-        source_clock = stamp if name == "ready-tsv" else captured
-        age = (now - source_clock).total_seconds()
-        if age < 0:
-            return {"source": label, "quality": "FUTURE", "read_at": iso(now), **observation(UNKNOWN, None)}
+        metadata = {"source": label, "read_at": iso(now), "captured_at": iso(captured)}
         options = spec.get("options", {})
-        answer = ADAPTERS[name](options, text, stamp, now, replay)
-        if answer["state"] == UNKNOWN and not answer["at"]:
-            return {"source": label, "quality": "UNAVAILABLE", "read_at": iso(now),
-                    "captured_at": iso(captured), "source_age_seconds": age, **answer}
-        if name in {"capacity-json", "lease-jsonl"} and answer["at"]:
-            # An old successful sample cannot be renewed by reading the file again.
-            age = max(age, (now - clock(answer["at"])).total_seconds())
+        try:
+            text, stamp = read(directory / spec["path"])
+        except FileNotFoundError:
+            if name != "file-mtime" or options.get("state") != "PRESENT" or replay:
+                raise
+            answer = observation("MISSING", now)
+        else:
+            answer = ADAPTERS[name](options, text, stamp, now, replay)
+        observed = clock(answer["at"]) if answer["at"] else None
+        if captured > now or (observed and observed > now):
+            return {**metadata, "quality": "CONTRADICTORY", "reason": "future capture or source clock",
+                    **observation(UNKNOWN, None)}
+        if answer["state"] == UNKNOWN or observed is None:
+            return {**metadata, "quality": "UNAVAILABLE", **answer}
+        # Capture can shorten reliance on an observation, never renew it.
+        age = (now - observed).total_seconds()
         max_age = spec.get("source_max_age_seconds", 300)
-        expired = age > max_age
+        expiry = min(observed, captured) + timedelta(seconds=max_age)
+        expired = now > expiry
         return {
-            "source": label, "read_at": iso(now), "captured_at": iso(captured), "source_age_seconds": age,
-            "source_expires_at": iso(now + timedelta(seconds=max_age - age)),
+            **metadata, "source_age_seconds": age, "source_expires_at": iso(expiry),
             "quality": "STALE" if expired else "CURRENT",
-            **(observation(UNKNOWN, clock(answer["at"]) if answer["at"] else None,
-                           last_state=answer["state"]) if expired else answer),
+            **(observation(UNKNOWN, observed, last_state=answer["state"]) if expired else answer),
         }
-    except FileNotFoundError:
-        if name == "file-mtime" and spec.get("options", {}).get("state") == "PRESENT" and not replay:
-            return {"source": label, "quality": "CURRENT", "read_at": iso(now),
-                    **observation("MISSING", now)}
-        return {"source": label, "quality": "UNAVAILABLE", "read_at": iso(now), **observation(UNKNOWN, None)}
     except (OSError, TypeError, KeyError, IndexError, ValueError):
         return {"source": label, "quality": "UNAVAILABLE", "read_at": iso(now), **observation(UNKNOWN, None)}
 
 
-def evaluate(spec, records, now):
+class Decision(NamedTuple):
+    value: bool | None
+    evidence: tuple[str, ...]
+    expires: datetime
+
+
+def evaluate(spec, records, now, validity=300):
     """Join normalized observations. This predicate has no knowledge of source formats."""
     absent = {"quality": "UNSUPPORTED", **observation(UNKNOWN, None)}
     axes = {axis: records.get(axis, absent) for axis in AXES}
@@ -426,58 +430,119 @@ def evaluate(spec, records, now):
     board = records.get("board", absent)
     progress = records.get("progress", absent)
     findings = []
-
-    def add(kind, keys):
-        if kind not in {row["kind"] for row in findings}:
-            findings.append({"kind": kind, "evidence": keys})
-
+    publication_expiry = now + timedelta(seconds=validity)
+    deadlines = {}
+    current = {}
     for name, row in records.items():
-        if row["quality"] in {"STALE", "FUTURE", "UNAVAILABLE"}:
+        if row["quality"] != "CURRENT" or row["state"] == UNKNOWN or not row.get("at"):
             findings.append({"kind": "OBSERVATION_STALE", "evidence": [name]})
+        else:
+            current[name] = clock(row["source_expires_at"]) if row.get("source_expires_at") else publication_expiry
+
+    # A single decisive input suffices for a true OR or a false AND. Otherwise
+    # all inputs must be known and the first expiry ends reliance on the result.
+    unknown = Decision(None, (), now)
+
+    def test(value, *keys, until=publication_expiry):
+        if not all(key in current for key in keys):
+            return unknown
+        expiry = min(publication_expiry, until, *(current[key] for key in keys))
+        return Decision(bool(value), keys, expiry)
+
+    def aged(key, eligible, seconds):
+        if key not in current or not eligible:
+            return test(False, key)
+        threshold = clock(records[key]["at"]) + timedelta(seconds=seconds)
+        return test(True, key) if now >= threshold else test(False, key, until=threshold)
+
+    def combine(decisive, decisions):
+        witnesses = [item for item in decisions if item.value is decisive]
+        if witnesses:
+            return max(witnesses, key=lambda item: item.expires)
+        if any(item.value is None for item in decisions):
+            return unknown
+        keys = tuple(dict.fromkeys(key for item in decisions for key in item.evidence))
+        return Decision(not decisive, keys, min(item.expires for item in decisions))
+
+    def any_of(*decisions):
+        return combine(True, decisions)
+
+    def all_of(*decisions):
+        return combine(False, decisions)
+
+    def record(kind, decision):
+        if decision.value:
+            findings.append({"kind": kind, "evidence": list(decision.evidence)})
+        deadlines[kind] = decision.expires
+
     running = execution["state"] == "LIVE"
     waiting = dependency["state"] == "WAITING" and bool(dependency.get("wait_on"))
+    terminal = "completion"
+    if "completion" not in records and records.get("handback", absent)["state"] == "COMPLETED":
+        terminal = "handback"
+        completion = axes["completion"] = records[terminal]
     done = completion["state"] in {"COMPLETED", "FAILED", "PROVIDER_FAILURE", "RESULT_UNPROVEN"}
-    if (not done and completion["quality"] in {"CURRENT", "UNSUPPORTED"} and
-            records.get("handback", absent)["state"] == "COMPLETED"):
-        completion = axes["completion"] = records["handback"]
-        done = True
-    if execution["state"] == "IDENTITY_MISMATCH":
-        add("IDENTITY_MISMATCH", ["execution"])
-    if completion["state"] in {"PROVIDER_FAILURE", "RESULT_UNPROVEN"}:
-        add(completion["state"], ["completion"])
-    if completion["state"] == "FAILED":
-        add("WORK_FAILED", ["completion"])
+    if completion["state"] == "COMPLETED" and spec.get("require_result") and "auxiliary" not in records:
+        findings.append({"kind": "OBSERVATION_STALE", "evidence": ["auxiliary"]})
+    deadlines["OBSERVATION_STALE"] = now if findings else min([publication_expiry, *current.values()])
+    finished = test(done, terminal)
+    record("IDENTITY_MISMATCH", test(execution["state"] == "IDENTITY_MISMATCH", "execution"))
+    record("PROVIDER_FAILURE", test(completion["state"] == "PROVIDER_FAILURE", terminal))
+    record("WORK_FAILED", test(completion["state"] == "FAILED", terminal))
+    result = test(completion["state"] == "RESULT_UNPROVEN", terminal)
     if completion["state"] == "COMPLETED" and spec.get("require_result"):
-        result = records.get("auxiliary", absent)
-        if result["state"] == "MISSING" or result.get("size") == 0:
+        witness = records.get("auxiliary", absent)
+        result = test(witness["state"] == "MISSING" or witness.get("size") == 0, terminal, "auxiliary")
+        if result.value:
             completion = axes["completion"] = {**completion, "state": "RESULT_UNPROVEN"}
-            add("RESULT_UNPROVEN", ["completion", "auxiliary"])
-    if board["state"] == "RUNNING" and done and board["at"] and completion["at"]:
-        divergence = max(clock(board["at"]), clock(completion["at"]))
-        if (now - divergence).total_seconds() >= spec.get("board_grace_seconds", 900):
-            add("BOARD_DISAGREES", ["board", "completion", "execution", "dependency"])
-    if ("progress_seconds" in spec and running and not done and not waiting and progress.get("at")
-            and progress["quality"] == "CURRENT"
-            and (now - clock(progress["at"])).total_seconds() >= spec["progress_seconds"]):
-        add("PROGRESS_STALE", ["execution", "progress", "dependency"])
-    if execution["state"] == "ABSENT" and not done and not waiting:
-        add("ABANDONED_SUSPECTED", ["execution", "completion"])
-    if consumption["state"] == "REFUSED":
-        add("CONSUMER_REFUSED", ["consumption", "publication", "dependency"])
-    same_revision = (not consumption.get("head") or publication.get("revision") == consumption.get("head"))
-    if publication["state"] == "MISSING" and (done or consumption["state"] == "REFUSED") and same_revision:
-        add("PUBLICATION_MISSING", ["publication", "dependency"])
-    if dependency.get("due_at") and dependency["state"] == "OWED" and clock(dependency["due_at"]) <= now:
-        add("ACTION_OVERDUE", ["dependency"])
-    if (consumption["state"] == "REFUSED" or waiting or dependency["state"] == "OWED"
-            or any(f["kind"] in {"BOARD_DISAGREES", "PUBLICATION_MISSING"} for f in findings)):
-        if (not dependency.get("owner") or
-                (consumption.get("head") and consumption["head"] != dependency.get("revision"))):
-            add("OWNER_UNKNOWN", ["dependency"])
-    for name in ("storage", "slot"):
-        state = records.get(name, absent)["state"]
-        if state in {"LOW", "OVERRUN"}:
-            add("STORAGE_HEADROOM" if name == "storage" else "SLOT_OVERRUN", [name])
+    record("RESULT_UNPROVEN", result)
+
+    grace = spec.get("board_grace_seconds", 900)
+    disagreement = all_of(
+        aged("board", board["state"] == "RUNNING", grace),
+        aged(terminal, done, grace),
+    )
+    record("BOARD_DISAGREES", disagreement)
+    active = []
+    if "completion" in records or "handback" in records:
+        active.append(test(not done, terminal))
+    if "dependency" in records:
+        active.append(test(not waiting, "dependency"))
+    if "progress_seconds" in spec:
+        overdue = aged("progress", True, spec["progress_seconds"])
+        record("PROGRESS_STALE", all_of(test(running, "execution"), overdue, *active))
+    record("ABANDONED_SUSPECTED", all_of(test(execution["state"] == "ABSENT", "execution"), *active))
+
+    refused = test(consumption["state"] == "REFUSED", "consumption")
+    record("CONSUMER_REFUSED", refused)
+    # A selected revision-bound gate must still be usable to compare revisions.
+    gate = consumption.get("head") or spec.get("sources", {}).get("consumption", {}).get("options", {}).get("head")
+    missing = all_of(test(publication["state"] == "MISSING", "publication"), any_of(finished, refused))
+    if gate:
+        missing = all_of(missing, test(publication.get("revision") == gate, "publication", "consumption"))
+    record("PUBLICATION_MISSING", missing)
+    owed = dependency["state"] == "OWED"
+    due = clock(dependency["due_at"]) if dependency.get("due_at") else None
+    if owed and due is None:
+        record("ACTION_OVERDUE", unknown)
+    elif owed and due > now:
+        record("ACTION_OVERDUE", test(False, "dependency", until=due))
+    else:
+        record("ACTION_OVERDUE", test(owed, "dependency"))
+
+    triggers = [test(waiting or owed, "dependency")]
+    if "consumption" in records:
+        triggers.append(refused)
+    if "board" in records and ("completion" in records or "handback" in records):
+        triggers.append(disagreement)
+    if "publication" in records and {"completion", "handback", "consumption"}.intersection(records):
+        triggers.append(missing)
+    unowned = test(not dependency.get("owner"), "dependency")
+    if gate:
+        unowned = any_of(unowned, test(dependency.get("revision") != gate, "dependency", "consumption"))
+    record("OWNER_UNKNOWN", all_of(any_of(*triggers), unowned))
+    record("STORAGE_HEADROOM", test(records.get("storage", absent)["state"] == "LOW", "storage"))
+    record("SLOT_OVERRUN", test(records.get("slot", absent)["state"] == "OVERRUN", "slot"))
     if completion["state"] in {"FAILED", "PROVIDER_FAILURE", "RESULT_UNPROVEN"}:
         lifecycle = "FAILED"
     elif done:
@@ -493,16 +558,17 @@ def evaluate(spec, records, now):
     return {
         "axes": axes, "board": board, "progress": progress, "lifecycle": lifecycle,
         "records": records, "findings": findings,
+        "finding_expires_at": {kind.lower(): iso(deadlines.get(kind, now)) for kind in selected_findings(records)},
     }
 
 
-def facts(spec, directory, now, replay):
+def facts(spec, directory, now, replay, validity=300):
     records = {}
     for name, source in spec["sources"].items():
         if name not in SOURCE_NAMES | {"storage", "slot", "cold_moves", "retention"}:
             raise ValueError("unknown work record name")
         records[name] = acquire(source, directory, now, replay)
-    return evaluate(spec, records, now)
+    return evaluate(spec, records, now, validity)
 
 
 def check(manifest, configuration, directory, now, replay, *, acquire_sources=True):
@@ -530,11 +596,12 @@ def check(manifest, configuration, directory, now, replay, *, acquire_sources=Tr
                 raise ValueError(f"invalid source declaration for {name}")
             if name not in SOURCE_NAMES | {"storage", "slot", "cold_moves", "retention"}:
                 raise ValueError(f"unknown work record name {name}")
-            if (name == "board" and source["format"] == "ready-tsv"
-                    and {"completion", "handback"}.intersection(spec["sources"])
+            if ("board" in spec["sources"] and {"completion", "handback"}.intersection(spec["sources"])
+                    and name in {"board", "completion", "handback"} and not configuration_error
                     and source.get("source_max_age_seconds", 300) <= spec.get("board_grace_seconds", 900)):
+                label = "READY" if source["format"] == "ready-tsv" else name
                 configuration_error = (
-                    "invalid configuration: READY source lifetime must exceed board_grace_seconds "
+                    f"invalid configuration: {label} source lifetime must exceed board_grace_seconds "
                     "to leave a positive disagreement window; increase source_max_age_seconds or "
                     "reduce board_grace_seconds"
                 )
@@ -543,7 +610,7 @@ def check(manifest, configuration, directory, now, replay, *, acquire_sources=Tr
         if configuration_error:
             outcome = {"axes": {}, "records": {}, "findings": [
                 {"kind": "OBSERVATION_STALE", "evidence": []},
-            ]}
+            ], "finding_expires_at": {kind.lower(): iso(now) for kind in selected_findings(spec["sources"])}}
             rows.append({**declaration, "observation": {
                 "observation_present": True, "local_state": UNKNOWN, "domain_state": UNKNOWN,
                 "observed_at": iso(now), "valid_for_seconds": 0, "reason": configuration_error,
@@ -553,26 +620,14 @@ def check(manifest, configuration, directory, now, replay, *, acquire_sources=Tr
         if not acquire_sources:
             rows.append(declaration)
             continue
-        outcome = facts(spec, directory, now, replay)
+        outcome = facts(spec, directory, now, replay, validity)
         findings = outcome["findings"]
         observed = any(item["quality"] == "CURRENT" and item["state"] != UNKNOWN
                        for item in outcome["records"].values())
         expiries = [clock(item["source_expires_at"]) for item in outcome["records"].values()
                     if item.get("source_expires_at")]
-        publication_expiry = now + timedelta(seconds=validity)
-        finding_expiries = {}
-        for finding in FINDINGS:
-            inputs = FINDING_INPUTS.get(finding, ())
-            if inputs and not any(key in spec["sources"] for key in inputs):
-                continue
-            selected = expiries if finding == "OBSERVATION_STALE" else [
-                clock(row["source_expires_at"])
-                for key in inputs
-                if (row := outcome["axes"].get(key, outcome["records"].get(key, {})))
-                and row.get("source_expires_at")
-            ]
-            finding_expiries[finding.lower()] = iso(min([publication_expiry, *selected]))
-        outcome["finding_expires_at"] = finding_expiries
+        # A clear judgment may change at a due time or grace boundary before its inputs age out.
+        expiries.extend(expiry for stamp in outcome["finding_expires_at"].values() if (expiry := clock(stamp)) > now)
         remaining = max(0, min([validity, *(int((expiry - now).total_seconds()) for expiry in expiries)]))
         local = "FINDING" if findings else ("OBSERVED" if observed and remaining else UNKNOWN)
         rows.append({**declaration, "observation": {
@@ -589,7 +644,8 @@ def check(manifest, configuration, directory, now, replay, *, acquire_sources=Tr
     }
 
 
-FINDING_INPUTS = {
+# Rule selection only. The evidence for each decision is determined in evaluate().
+FINDING_SOURCES = {
     "BOARD_DISAGREES": ("board", "completion"), "WORK_FAILED": ("completion",), "PROVIDER_FAILURE": ("completion",),
     "RESULT_UNPROVEN": ("completion", "auxiliary"), "CONSUMER_REFUSED": ("consumption",),
     "PUBLICATION_MISSING": ("completion", "publication"), "ACTION_OVERDUE": ("dependency",),
@@ -597,6 +653,13 @@ FINDING_INPUTS = {
     "ABANDONED_SUSPECTED": ("execution", "completion"), "PROGRESS_STALE": ("execution", "progress"),
     "SLOT_OVERRUN": ("slot",), "STORAGE_HEADROOM": ("storage",),
 }
+
+
+def selected_findings(sources):
+    names = set(sources)
+    if "handback" in names:
+        names.add("completion")
+    return [kind for kind in FINDINGS if kind == "OBSERVATION_STALE" or names.intersection(FINDING_SOURCES[kind])]
 
 
 def prometheus(document, now):
@@ -608,16 +671,9 @@ def prometheus(document, now):
         yield f"constellation_work_records_timestamp_seconds{{{labels}}} {int(now.timestamp())}"
         fresh_until = clock(observation["observed_at"]) + timedelta(seconds=observation["valid_for_seconds"])
         yield f"constellation_work_records_fresh_until_seconds{{{labels}}} {int(fresh_until.timestamp())}"
-        for finding in FINDINGS:
-            # A stale input cannot establish recovery of another condition.
-            inputs = FINDING_INPUTS.get(finding, ())
-            if inputs and not any(key in output["records"] for key in inputs):
-                continue
-            current = all((row := output["axes"].get(key, output["records"].get(key, {})))
-                          and row["quality"] == "CURRENT" and row["state"] != UNKNOWN for key in inputs)
-            value = 1 if finding in issues else (0 if current else 3)
-            name = finding.lower()
-            finding_fresh_until = clock(output.get("finding_expires_at", {}).get(name, iso(fresh_until)))
+        for name, deadline in output["finding_expires_at"].items():
+            finding_fresh_until = clock(deadline)
+            value = 1 if name.upper() in issues else (0 if finding_fresh_until > now else 3)
             yield f'constellation_work_record_fresh_until_seconds{{{labels},finding="{name}"}} {int(finding_fresh_until.timestamp())}'
             yield f'constellation_work_record_state{{{labels},finding="{name}"}} {value}'
         store = output["records"].get("storage", {})
@@ -641,10 +697,7 @@ def rules(document, configuration):
         concern = item["id"]
         select = f'site="{site}",job="{job}",instance="{instance}",project="{project}",concern="{concern}"'
         timestamp = f"constellation_work_records_timestamp_seconds{{{select}}}"
-        for finding in FINDINGS:
-            inputs = FINDING_INPUTS.get(finding, ())
-            if inputs and not any(key in configuration["concerns"][concern]["sources"] for key in inputs):
-                continue
+        for finding in selected_findings(configuration["concerns"][concern]["sources"]):
             name = finding.lower()
             state = f'constellation_work_record_state{{{select},finding="{name}"}}'
             fresh_until = f'max without(finding) (constellation_work_record_fresh_until_seconds{{{select},finding="{name}"}})'
