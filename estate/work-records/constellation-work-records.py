@@ -171,6 +171,9 @@ def session(config, text, stamp, now, replay):
 
 
 def ready(config, text, stamp, now, replay):
+    # The snapshot clock can contradict acquisition even without a matching row.
+    if stamp > now:
+        return observation(UNKNOWN, stamp)
     rows = {}
     for line in text.splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
@@ -465,7 +468,7 @@ def evaluate(spec, records, now, validity=300):
         return Decision(not decisive, keys, min(item.expires for item in decisions))
 
     def any_of(*decisions):
-        return combine(True, decisions)
+        return combine(True, decisions) if decisions else unknown
 
     def all_of(*decisions):
         return combine(False, decisions)
@@ -477,35 +480,37 @@ def evaluate(spec, records, now, validity=300):
 
     running = execution["state"] == "LIVE"
     waiting = dependency["state"] == "WAITING" and bool(dependency.get("wait_on"))
-    terminal = "completion"
-    if "completion" not in records and records.get("handback", absent)["state"] == "COMPLETED":
-        terminal = "handback"
-        completion = axes["completion"] = records[terminal]
-    done = completion["state"] in {"COMPLETED", "FAILED", "PROVIDER_FAILURE", "RESULT_UNPROVEN"}
-    if completion["state"] == "COMPLETED" and spec.get("require_result") and "auxiliary" not in records:
+    # Each terminal record can independently establish completion. Ruling it
+    # out requires every declared alternative, each with its own clock.
+    terminals = {key: records[key]["state"] for key in ("completion", "handback") if key in records}
+    failures = {"FAILED", "PROVIDER_FAILURE", "RESULT_UNPROVEN"}
+    done = {key: state in failures or state == "COMPLETED" for key, state in terminals.items()}
+    finished = any_of(*(test(is_done, key) for key, is_done in done.items()))
+    needs_result = {key for key, state in terminals.items()
+                    if key in current and state == "COMPLETED" and spec.get("require_result")}
+    if needs_result and "auxiliary" not in records:
         findings.append({"kind": "OBSERVATION_STALE", "evidence": ["auxiliary"]})
     deadlines["OBSERVATION_STALE"] = now if findings else min([publication_expiry, *current.values()])
-    finished = test(done, terminal)
     record("IDENTITY_MISMATCH", test(execution["state"] == "IDENTITY_MISMATCH", "execution"))
-    record("PROVIDER_FAILURE", test(completion["state"] == "PROVIDER_FAILURE", terminal))
-    record("WORK_FAILED", test(completion["state"] == "FAILED", terminal))
-    result = test(completion["state"] == "RESULT_UNPROVEN", terminal)
-    if completion["state"] == "COMPLETED" and spec.get("require_result"):
-        witness = records.get("auxiliary", absent)
-        result = test(witness["state"] == "MISSING" or witness.get("size") == 0, terminal, "auxiliary")
-        if result.value:
-            completion = axes["completion"] = {**completion, "state": "RESULT_UNPROVEN"}
+    for kind, failure in (("PROVIDER_FAILURE", "PROVIDER_FAILURE"), ("WORK_FAILED", "FAILED")):
+        record(kind, any_of(*(test(state == failure, key) for key, state in terminals.items())))
+    witness = records.get("auxiliary", absent)
+    results = []
+    for key, state in terminals.items():
+        if key in needs_result:
+            results.append(test(witness["state"] == "MISSING" or witness.get("size") == 0, key, "auxiliary"))
+        else:
+            results.append(test(state == "RESULT_UNPROVEN", key))
+    result = any_of(*results)
     record("RESULT_UNPROVEN", result)
 
     grace = spec.get("board_grace_seconds", 900)
     disagreement = all_of(
         aged("board", board["state"] == "RUNNING", grace),
-        aged(terminal, done, grace),
+        any_of(*(aged(key, is_done, grace) for key, is_done in done.items())),
     )
     record("BOARD_DISAGREES", disagreement)
-    active = []
-    if "completion" in records or "handback" in records:
-        active.append(test(not done, terminal))
+    active = [test(not is_done, key) for key, is_done in done.items()]
     if "dependency" in records:
         active.append(test(not waiting, "dependency"))
     if "progress_seconds" in spec:
@@ -533,9 +538,9 @@ def evaluate(spec, records, now, validity=300):
     triggers = [test(waiting or owed, "dependency")]
     if "consumption" in records:
         triggers.append(refused)
-    if "board" in records and ("completion" in records or "handback" in records):
+    if "board" in records and terminals:
         triggers.append(disagreement)
-    if "publication" in records and {"completion", "handback", "consumption"}.intersection(records):
+    if "publication" in records and (terminals or "consumption" in records):
         triggers.append(missing)
     unowned = test(not dependency.get("owner"), "dependency")
     if gate:
@@ -543,9 +548,18 @@ def evaluate(spec, records, now, validity=300):
     record("OWNER_UNKNOWN", all_of(any_of(*triggers), unowned))
     record("STORAGE_HEADROOM", test(records.get("storage", absent)["state"] == "LOW", "storage"))
     record("SLOT_OVERRUN", test(records.get("slot", absent)["state"] == "OVERRUN", "slot"))
-    if completion["state"] in {"FAILED", "PROVIDER_FAILURE", "RESULT_UNPROVEN"}:
+    # A single summary axis must not mask a direct failure or select the
+    # evidence used by the individual decisions above.
+    if finished.value:
+        key = next((key for key, state in terminals.items() if key in current and state in failures),
+                   finished.evidence[0])
+        completion = records[key]
+        if result.value and completion["state"] == "COMPLETED":
+            completion = {**completion, "state": "RESULT_UNPROVEN"}
+        axes["completion"] = completion
+    if completion["state"] in failures:
         lifecycle = "FAILED"
-    elif done:
+    elif finished.value:
         lifecycle = "COMPLETED"
     elif waiting:
         lifecycle = "WAITING"

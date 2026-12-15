@@ -329,6 +329,170 @@ def test_handback_supports_disagreement_only_until_its_own_expiry(tmp_path):
     assert states['board_disagrees'] == states['owner_unknown'] == 3
 
 
+def stamped_source(directory, name, state, age=0, lifetime=1800):
+    path = directory / name
+    path.write_text('observed\n')
+    stamp = (NOW - timedelta(seconds=age)).timestamp()
+    os.utime(path, (stamp, stamp))
+    return {'format': 'file-mtime', 'path': name, 'source_max_age_seconds': lifetime,
+            'options': {'state': state}}
+
+
+def dual_sources(directory, *, future=False):
+    board = directory / 'ready.tsv'
+    row = 'other' if future else 'work'
+    board.write_text(f'{row}\tRUNNING\ta\tb\tc\td\te\n')
+    stamp = (NOW + timedelta(seconds=3600 if future else -901)).timestamp()
+    os.utime(board, (stamp, stamp))
+    return {
+        'board': {'format': 'ready-tsv', 'path': board.name, 'source_max_age_seconds': 1800,
+                  'options': {'row': 'work'}},
+        'completion': stamped_source(directory, 'completion', 'RUNNING', 901),
+        'handback': record_source(directory, 'handback', 'COMPLETED', 901, 1800),
+        'dependency': record_source(directory, 'dependency', 'CLEAR', 901, 1800),
+    }
+
+
+def test_completed_handback_outweighs_unfinished_completion(tmp_path):
+    sources = dual_sources(tmp_path)
+    observation, states = collect(tmp_path, sources, board_grace_seconds=900)
+    facts = observation['facts']
+    assert all(rec['quality'] == 'CURRENT' for rec in facts['records'].values())
+    assert facts['records']['completion']['state'] == 'RUNNING'
+    assert (states['board_disagrees'], states['owner_unknown']) == (1, 1)
+    assert facts['axes']['completion']['state'] == facts['lifecycle'] == 'COMPLETED'
+    assert {item['kind']: set(item['evidence']) for item in facts['findings']} == {
+        'BOARD_DISAGREES': {'board', 'handback'},
+        'OWNER_UNKNOWN': {'board', 'handback', 'dependency'},
+    }
+    sources['handback']['source_max_age_seconds'] = 902
+    _, states = collect(tmp_path, sources, NOW + timedelta(seconds=2))
+    assert (states['board_disagrees'], states['owner_unknown'], states['observation_stale']) == (3, 3, 1)
+
+
+def test_future_ready_without_selected_row_names_clock_contradiction(tmp_path):
+    sources = dual_sources(tmp_path, future=True)
+    del sources['completion']  # Isolate the READY clock from terminal selection.
+    observation, states = collect(tmp_path, sources)
+    board = observation['facts']['records']['board']
+    assert (states['board_disagrees'], states['owner_unknown'], states['observation_stale']) == (3, 3, 1)
+    assert board['quality'] == 'CONTRADICTORY'
+    assert 'future' in board['reason'].lower()
+    assert board['state'] == 'UNKNOWN' and board['at'] is None
+    assert 'by_state' not in board and 'last_state' not in board
+
+
+def decision_case(directory, case):
+    # Each pair is the exported code and seconds of reliance from NOW.
+    sources = dual_sources(directory, future=case == 'future')
+    spec = {'sources': sources, 'board_grace_seconds': 900}
+    if case == 'review':
+        return spec, {'board_disagrees': (1, 180), 'owner_unknown': (1, 180), 'observation_stale': (0, 180)}
+    if case == 'future':
+        return spec, {'board_disagrees': (3, 0), 'owner_unknown': (3, 0), 'observation_stale': (1, 0)}
+    if case == 'stale-completion':
+        sources['completion'] = record_source(directory, 'completion', 'FAILED', 1801, 1800)
+        sources['execution'] = record_source(directory, 'execution', 'ABSENT')
+        sources['handback']['source_max_age_seconds'] = 908
+        return spec, {
+            'board_disagrees': (1, 7), 'owner_unknown': (1, 7), 'abandoned_suspected': (0, 7),
+            'work_failed': (3, 0), 'observation_stale': (1, 0),
+        }
+    if case == 'two-terminal':
+        sources['completion'] = record_source(directory, 'completion', 'PROVIDER_FAILURE', 901, 904)
+        sources['handback'] = record_source(directory, 'handback', 'FAILED', 901, 917)
+        sources['execution'] = record_source(directory, 'execution', 'IDENTITY_MISMATCH', lifetime=12)
+        sources['dependency'] = record_source(directory, 'dependency', 'OWED', lifetime=23, due_at=monitor.iso(NOW))
+        sources['consumption'] = record_source(directory, 'consumption', 'REFUSED', lifetime=19)
+        return spec, {
+            'board_disagrees': (1, 16), 'provider_failure': (1, 3), 'work_failed': (1, 16),
+            'identity_mismatch': (1, 12), 'action_overdue': (1, 23), 'owner_unknown': (1, 23),
+            'consumer_refused': (1, 19), 'observation_stale': (0, 3),
+        }
+    if case == 'grace':
+        sources['completion'] = record_source(directory, 'completion', 'COMPLETED', 899, 1800)
+        sources['handback']['source_max_age_seconds'] = 907
+        return spec, {'board_disagrees': (1, 6), 'owner_unknown': (1, 6)}
+    spec['progress_seconds'] = 60
+    sources['execution'] = record_source(directory, 'execution', 'LIVE', lifetime=17)
+    sources['progress'] = record_source(directory, 'progress', 'RUNNING', 100, 111)
+    sources['handback']['source_max_age_seconds'] = 908
+    if case in ('live', 'absent'):
+        sources['handback'] = record_source(directory, 'handback', 'RUNNING', 901, 908)
+        if case == 'absent':
+            sources['execution'] = record_source(directory, 'execution', 'ABSENT', lifetime=17)
+            return spec, {'abandoned_suspected': (1, 7), 'progress_stale': (0, 17)}
+        return spec, {'progress_stale': (1, 7), 'abandoned_suspected': (0, 17),
+                      'board_disagrees': (0, 7), 'owner_unknown': (0, 7)}
+    assert case == 'all'
+    spec['require_result'] = True
+    sources.update(
+        auxiliary=stamped_source(directory, 'auxiliary', 'MISSING', lifetime=5),
+        publication=record_source(directory, 'publication', 'MISSING', lifetime=13, checks={'a': 'MISSING'}),
+        consumption=record_source(directory, 'consumption', 'ACCEPTED', lifetime=2),
+        slot=stamped_source(directory, 'slot', 'OVERRUN', lifetime=31),
+        storage=stamped_source(directory, 'storage', 'LOW', lifetime=29),
+    )
+    sources['publication']['options']['required'] = ['a']
+    expected = {
+        'board_disagrees': (1, 7), 'work_failed': (0, 7), 'provider_failure': (0, 7),
+        'result_unproven': (1, 5), 'consumer_refused': (0, 2), 'publication_missing': (1, 7),
+        'action_overdue': (0, 180), 'owner_unknown': (1, 7), 'identity_mismatch': (0, 17),
+        'abandoned_suspected': (0, 17), 'progress_stale': (0, 7), 'observation_stale': (0, 2),
+        'slot_overrun': (1, 31), 'storage_headroom': (1, 29),
+    }
+    assert set(expected) == {name.lower() for name in monitor.FINDINGS}
+    return spec, expected
+
+
+@pytest.fixture(scope='module')
+def decision_engine(tmp_path_factory):
+    with promql_engine(tmp_path_factory.mktemp('decisions')) as url:
+        yield url
+
+
+@pytest.mark.parametrize('case', ['review', 'future', 'all', 'two-terminal', 'grace', 'live', 'absent',
+                                  'stale-completion'])
+def test_finding_inputs_through_export_and_rules(tmp_path, decision_engine, case):
+    spec, expected = decision_case(tmp_path, case)
+    configuration = work_configuration(spec['sources'])
+    configuration['concerns']['test'] = spec
+    configuration['metrics']['site'] = case
+    document = monitor.check(work_manifest(), configuration, tmp_path, NOW, True)
+    group, = monitor.rules(document, configuration)['groups']
+    rules = {rule['annotations']['summary'].split(' ', 1)[1].replace(' ', '_'): rule['expr']
+             for rule in group['rules']}
+    labels = f'site="{case}",job="node",instance="shared:9100",'
+    corpus = ''.join(line.replace('{', '{' + labels, 1) + f' {int(NOW.timestamp() * 1000)}\n'
+                     for line in monitor.prometheus(document, NOW))
+    url = decision_engine
+    assert engine_request(url + '/api/v1/import/prometheus', corpus.encode())[0] == 204
+    assert engine_request(url + '/internal/force_flush', b'')[0] == 200
+    def values(expression, at=NOW):
+        return [float(item['value'][1]) for item in engine_query(url, expression, at)]
+
+    results = {}
+    for finding, (_, seconds) in expected.items():
+        selector = '{' + engine_labels(case) + f',finding="{finding}"}}'
+        raw = values('constellation_work_record_state' + selector)
+        deadlines = values('constellation_work_record_fresh_until_seconds' + selector)
+        remaining = [stamp - NOW.timestamp() for stamp in deadlines]
+        at = NOW + timedelta(seconds=seconds)
+        initial = values(rules[finding])
+        before = values(rules[finding], at - timedelta(seconds=1)) if seconds else initial
+        expired = values(rules[finding], at)
+        print(case, finding, 'raw', raw, 'remaining', remaining, 'initial', initial,
+              'last valid', before, f'+{seconds}s', expired)
+        results[finding] = raw, remaining, initial, before, expired
+    for finding, (code, seconds) in expected.items():
+        alert = [code] if code else []
+        fallback = [1] if finding == 'observation_stale' else [3]
+        assert results[finding] == ([code], [seconds], alert, alert, fallback), finding
+    if case == 'future':
+        board = document['concerns'][0]['observation']['facts']['board']
+        assert board['quality'] == 'CONTRADICTORY' and 'future' in board['reason'].lower()
+
+
 def test_board_disagreement_requires_compatible_current_sources(tmp_path):
     board = tmp_path / 'ready.tsv'
     board.write_text('work\tRUNNING\ta\tb\tc\td\te\n')
