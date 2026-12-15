@@ -648,7 +648,7 @@ fn direct_settlement_must_match_the_dispatched_episode() {
     assert_eq!(original["phase"], "driving");
     assert_eq!(original["dispatch_started"], true);
     assert!(original["issuance"].is_string() && original["attempt"].is_string());
-    let db = harness.path("campaign/active.sqlite.intervention-receipts");
+    let db = harness.path("campaign/active.sqlite.fake-state");
     assert_eq!(fs::read_to_string(db.join("pc")).unwrap(), "dispatched");
     let recoveries = harness.count("ag recover");
 
@@ -837,7 +837,7 @@ fn indeterminate_dispatch_is_never_retried() {
 
     // An explicit halt in the original AG campaign ends the wait.
     fs::write(
-        harness.path("campaign/active.sqlite.intervention-receipts/pc"),
+        harness.path("campaign/active.sqlite.fake-state/pc"),
         "halted",
     )
     .unwrap();
@@ -2155,8 +2155,24 @@ fn archive_indeterminate_keeps_both_unknowns_and_attestation_without_settlement(
     let (h, active) = archive_fixture();
     let result = archive(&h, &active).unwrap();
     let archive = std::path::Path::new(result["archive"].as_str().unwrap());
-    assert!(archive.join("active.sqlite").exists());
     assert!(!h.config().ag.database.exists());
+    let recorded: Value =
+        serde_json::from_slice(&fs::read(archive.join("ag-disposition.json")).unwrap()).unwrap();
+    for name in [
+        "active.sqlite",
+        "active.sqlite.intervention-receipts",
+        "active.sqlite.intervention-submissions.lock",
+    ] {
+        assert!(!h.path("campaign").join(name).exists(), "{name}");
+        let bytes = fs::read(archive.join(name)).unwrap();
+        assert_eq!(
+            recorded["files"][name],
+            format!(
+                "sha256:{:x}",
+                <sha2::Sha256 as sha2::Digest>::digest(&bytes)
+            )
+        );
+    }
     let evidence: Value =
         serde_json::from_slice(&fs::read(archive.join("disposition.json")).unwrap()).unwrap();
     assert_eq!(evidence["reason"], "executor lost during start");
@@ -2197,6 +2213,25 @@ fn archive_indeterminate_keeps_both_unknowns_and_attestation_without_settlement(
     );
     assert!(h.events("settled").is_empty());
     assert_eq!(h.effects(), 1);
+}
+
+#[test]
+fn archive_indeterminate_requires_every_campaign_file_at_its_recorded_digest() {
+    for fault in [
+        "leave_sidecar",
+        "drop_sidecar",
+        "wrong_file_digest",
+        "missing_files",
+    ] {
+        let (h, active) = archive_fixture();
+        h.control(fault, "yes");
+        let error = archive(&h, &active).unwrap_err();
+        assert!(error.contains("campaign file"), "{fault}: {error}");
+        assert_eq!(h.state()["active"], active, "{fault}");
+        assert_eq!(states(&status(&h))[5], "ABSENT");
+        assert!(h.events("episode_closed").is_empty());
+        assert!(h.closed_outcomes().is_empty());
+    }
 }
 
 #[test]

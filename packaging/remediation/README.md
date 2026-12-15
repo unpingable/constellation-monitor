@@ -326,13 +326,17 @@ path. Keep the following private files together under
 executor stores in place.
 
 - AG's `ag-disposition.json` preserves the request, operator UID and time,
-  reason, attestation, inspection and file digests. AG writes this before
-  retiring the checkpointed database and its intervention sidecars.
+  reason, attestation, inspection and, under `files`, the SHA-256 of the
+  database and each intervention sidecar. AG makes this file durable before
+  retiring the checkpointed database and its sidecars.
 - The archived database retains `reconciliation_required`. There is no new
   settlement, non-occurrence, retry or completion.
 - The consumer's `disposition.json` preserves the episode, testimony and
   inspection. The consumer writes it and closes the episode only after AG
-  confirms the exact archive and request.
+  confirms the exact archive and request, and the database and every
+  sidecar AG recorded (`.intervention-receipts`,
+  `.intervention-submissions.lock`) are in the archive at their recorded
+  digests with none left in the live directory.
 
 Both dispositions keep the first unknown under
 `inspection.current.state.reconciliation_required.indeterminate` with its

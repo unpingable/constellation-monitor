@@ -72,6 +72,55 @@ pub(super) fn move_campaign(database: &Path, target: &Path) -> Result<Vec<String
     Ok(files)
 }
 
+fn present(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        metadata => metadata.map(|_| true).map_err(io),
+    }
+}
+
+// AG's disposition names each campaign file it retired with its SHA-256.
+// Require the main database and every named sidecar in the archive at that
+// digest, nothing left behind, and no unnamed sidecar in either place.
+fn verify_archived_files(database: &Path, target: &Path, files: &Value) -> Result<(), String> {
+    let parent = database.parent().ok_or("no database directory")?;
+    let name = database
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("invalid database name")?;
+    let refuse = |file: &str| format!("AG did not retire campaign file {file} as recorded");
+    let names = [
+        name.to_owned(),
+        format!("{name}.intervention-receipts"),
+        format!("{name}.intervention-submissions.lock"),
+    ];
+    let files = files.as_object().ok_or_else(|| refuse("inventory"))?;
+    if !files.contains_key(name) || files.keys().any(|file| !names.contains(file)) {
+        return Err(refuse("inventory"));
+    }
+    for file in &names {
+        let archived = target.join(file);
+        if present(&parent.join(file))? {
+            return Err(refuse(file));
+        }
+        let Some(recorded) = files.get(file) else {
+            if present(&archived)? {
+                return Err(refuse(file));
+            }
+            continue;
+        };
+        if !present(&archived)? || !fs::symlink_metadata(&archived).map_err(io)?.is_file() {
+            return Err(refuse(file));
+        }
+        let mut hash = Sha256::new();
+        std::io::copy(&mut fs::File::open(&archived).map_err(io)?, &mut hash).map_err(io)?;
+        if recorded.as_str() != Some(format!("sha256:{:x}", hash.finalize()).as_str()) {
+            return Err(refuse(file));
+        }
+    }
+    Ok(())
+}
+
 // The first Docket evidence may describe transport loss. Bind the two
 // records by custody and verify the receipt against its own digest.
 fn confirms_unknowns(active: &Episode, inspection: &Value) -> bool {
@@ -183,6 +232,7 @@ pub fn archive_indeterminate(
     {
         return Err("AG did not archive this exact campaign and attestation".into());
     }
+    verify_archived_files(database, &target, &ag["files"])?;
     let inspection = &ag["inspection"];
     if !confirms_unknowns(active, inspection) {
         return Err("AG did not confirm this indeterminate attempt".into());

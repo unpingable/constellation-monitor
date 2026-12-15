@@ -1,7 +1,8 @@
 #!/bin/bash
 # Fake `ag-loopctl` for consumer tests: a small program-counter machine over
-# "$DB.intervention-receipts/", answering with snapshots shaped like AG's OccurrenceSnapshotV1
-# ({"state":{"<program_counter>":{...}}}). Docket custody is "$DB.intervention-receipts/docket";
+# "$DB.fake-state/", answering with snapshots shaped like AG's OccurrenceSnapshotV1
+# ({"state":{"<program_counter>":{...}}}). Docket custody is "$DB.fake-state/docket";
+# "$DB.intervention-receipts" and "$DB.intervention-submissions.lock" are AG's sidecar files;
 # every real effect is one line in "$FAKE_DIR/effects.log". Controls in
 # $FAKE_DIR: refuse_<command> (exit 1), crash_before_init, crash_after_authorize
 # and crash_in_dispatch (SIGKILL the caller once), dispatch_outcome
@@ -30,7 +31,7 @@ case "$cmd" in
     [ -n "$plan" ] || { echo "the catalog pins exact plans; the exact executor plan is required" >&2; exit 1; }
     echo "$cmd $plan" >> "$dir/plans.log";;
 esac
-st="$db.intervention-receipts"
+st="$db.fake-state"
 D0="sha256:0000000000000000000000000000000000000000000000000000000000000000"
 ISS="sha256:1111111111111111111111111111111111111111111111111111111111111111"
 ATT="sha256:2222222222222222222222222222222222222222222222222222222222222222"
@@ -75,7 +76,8 @@ case "$cmd" in
     [ -e "$db" ] && { echo "campaign store already exists: $db" >&2; exit 1; }
     if [ -e "$dir/crash_before_init" ]; then rm "$dir/crash_before_init"; kill -9 "$PPID"; exit 0; fi
     refuse
-    touch "$db"; mkdir -p "$st"
+    rm -rf "$st"; touch "$db"; mkdir -p "$st"
+    printf 'receipts %s' "$genesis" > "$db.intervention-receipts"; : > "$db.intervention-submissions.lock"
     put campaign "$(field campaign "$genesis")"; put occurrence "$(field occurrence "$genesis")"
     put pc observation_required; snapshot;;
   status) [ -e "$db" ] || { echo "no campaign store" >&2; exit 1; }; snapshot;;
@@ -89,11 +91,13 @@ control, db = map(pathlib.Path, sys.argv[1:3])
 request = json.loads(sys.argv[3])
 attempt, issuance = sys.argv[4:]
 target = db.parent / "archive" / request["campaign"]
-dest = target / db.name
-ledger = db.with_name(db.name + ".intervention-receipts")
-saved = target / ledger.name
-source = saved if saved.exists() else ledger
-read = lambda field: (source / field).read_text()
+read = lambda field: (db.parent / (db.name + ".fake-state") / field).read_text()
+names = [db.name + suffix for suffix in ("", ".intervention-receipts", ".intervention-submissions.lock")]
+files = {}
+for name in names:
+    for path in (db.parent / name, target / name):
+        if path.is_file():
+            files[name] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
 if pathlib.Path(str(db)+"-wal").exists():
     sys.exit("busy WAL")
 if (control/"dispatch_outcome").read_text().strip() != "indeterminate" or read("pc") != "reconciliation_required":
@@ -120,19 +124,26 @@ if (control/"wrong_marker").exists():
     executor["receipt"] = digest(receipt)
 if (control/"wrong_digest").exists():
     executor["receipt"] = attempt
+if (control/"missing_files").exists():
+    files = {}
+if (control/"wrong_file_digest").exists():
+    files[names[1]] = attempt
 evidence = dict(request=request, archive=str(target), operator_uid=os.geteuid(), at_unix_ms=123,
-                inspection=inspection)
+                inspection=inspection, files=files)
 target.mkdir(parents=True, exist_ok=True)
 path = target/"ag-disposition.json"
 if path.exists() and json.loads(path.read_text()) != evidence:
     sys.exit("changed request")
 path.write_text(json.dumps(evidence))
-if db.exists():
-    db.rename(dest)
-if (control/"interrupt_archive").exists():
-    sys.exit("interrupted")
-if ledger.exists():
-    ledger.rename(saved)
+for index, name in enumerate(names):
+    if index == 2 and (control/"leave_sidecar").exists():
+        continue
+    if (db.parent / name).exists():
+        (db.parent / name).rename(target / name)
+    if (control/"interrupt_archive").exists():
+        sys.exit("interrupted")
+if (control/"drop_sidecar").exists():
+    (target / names[1]).unlink()
 if (control/"wrong_archive").exists():
     evidence["request"]["campaign"] = attempt
 print(json.dumps(dict(outcome="archived_indeterminate", evidence=evidence)))
