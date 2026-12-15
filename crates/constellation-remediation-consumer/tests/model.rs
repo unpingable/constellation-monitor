@@ -9,7 +9,7 @@ mod common;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::provider::{FakeProvider, Reply, completion, decision};
 use common::*;
@@ -470,21 +470,29 @@ fn provider_error_then_valid_answer_proceeds() {
 
 #[test]
 fn timeout_is_charged_at_the_ceiling_and_never_retried() {
+    // Bound the unanswered request itself, excluding process startup, LA
+    // accounting and journal syncs on either side of the provider call.
+    let (disconnected, observed) = std::sync::mpsc::channel();
     let provider = FakeProvider::start(vec![
-        Reply::Hang(Duration::from_secs(4)),
+        Reply::WaitForDisconnect(Duration::from_secs(4), disconnected),
         decision("start_canary", "current_down"),
     ]);
     let harness = Harness::model(&provider);
-    let started = Instant::now();
     assert_eq!(harness.result(), "timeout");
-    assert!(started.elapsed() < Duration::from_secs(4));
     assert_eq!(provider.sends(), 1);
+    observed
+        .recv()
+        .expect("client must close before the provider gives up");
     let settled = settles(&harness);
     assert_eq!(settled.len(), 1);
     assert!(
         settled[0].contains(" timeout ceiling_assumed "),
         "{settled:?}"
     );
+    assert_no_ag(&harness);
+    assert_eq!(harness.result(), "abstained");
+    assert_eq!(provider.sends(), 1);
+    assert_eq!(settles(&harness), settled);
     assert_no_ag(&harness);
 }
 

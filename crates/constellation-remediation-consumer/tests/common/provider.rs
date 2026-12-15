@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 pub enum Reply {
     /// HTTP status and raw body.
     Raw(u16, Vec<u8>),
-    /// Never answer within the client's deadline.
-    Hang(Duration),
+    /// Withhold the response and signal only if the client closes first.
+    WaitForDisconnect(Duration, std::sync::mpsc::Sender<()>),
     /// SIGKILL the consumer pass after the request arrived (a crash after
     /// the send, before settlement).
     KillClient,
@@ -180,7 +180,12 @@ fn serve(stream: TcpStream, shared: &Arc<Mutex<Shared>>) {
             let _ = stream.write_all(&body);
             let _ = stream.flush();
         }
-        Reply::Hang(duration) => thread::sleep(duration),
+        Reply::WaitForDisconnect(limit, disconnected) => {
+            reader.get_ref().set_read_timeout(Some(limit)).unwrap();
+            if matches!(reader.read(&mut [0]), Ok(0)) {
+                let _ = disconnected.send(());
+            }
+        }
         Reply::KillClient => {
             let pid = shared
                 .lock()
