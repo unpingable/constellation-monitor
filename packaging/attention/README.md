@@ -190,9 +190,9 @@ command inputs (nq_status command plus saved-check commands) and S
 submissions in one pass; the unit assumes I <= 2 and S <= 6 (780 s). Raise
 it with a drop-in for more command inputs.
 
-Operator acceptance: nothing in the estate watches this unit. A pass that
-cannot run fails every minute with no report and no notification, and an
-NQ `nq.systemd_unit` watcher cannot see a oneshot unit. The liveness signal
+Where configured, Estate checks the timer and the last service result.
+For a failed run, see [Resume after an interrupted pass](../../docs/ATTENTION.md#resume-after-an-interrupted-pass).
+A oneshot is normally inactive between passes. The liveness signal
 is the age of `/var/lib/constellation-attention/report.json`; the status site
 or renderer that reads it is responsible for flagging a report older than a
 few minutes. The unit has a commented `OnFailure=` for an optional local

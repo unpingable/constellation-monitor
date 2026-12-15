@@ -7,8 +7,7 @@ Documentation=file:/usr/share/doc/constellation-attention/ATTENTION.md
 After=local-fs.target network-online.target time-sync.target
 Wants=network-online.target
 ConditionPathExists=/etc/constellation-attention/attention.toml
-# Nothing in the estate watches this unit (ATTENTION.md, Known limits). A
-# failed pass can optionally start a local handler the operator provides:
+# A failed pass can optionally start a local handler the operator provides:
 #OnFailure=constellation-attention-failed.service
 
 [Service]

@@ -498,11 +498,54 @@ with each new intent recorded as `unknown` without a notification id. Then:
 A pass exits 3 when it evaluates zero inputs, any configured input was not
 readable or current or carries a rejected definition, any retained delivery is
 unaccepted (other than deliberate refusals), or a trigger was dropped. The
-packaged unit runs `evaluate --service-exit`. A successfully published
-`input_error` for a configured input returns process success in this mode.
+packaged unit without overrides runs `evaluate --service-exit`. In this mode
+a published `input_error` for a configured input returns process success.
 The report and journal summary still record exit code 3. A pass with zero
 evaluated inputs, a delivery failure, a combined failure or a fatal evaluator
 error fails the unit.
+
+### Resume after an interrupted pass
+
+An active `constellation-attention.timer` can have a failed oneshot service.
+If Estate reports a failed last run, keep the report, state and intents in
+`/var/lib/constellation-attention/`. Record the previous `evaluated_at` and
+inspect the last invocation before another pass replaces its result.
+
+```sh
+systemctl show constellation-attention.timer \
+  -p ActiveState -p LastTriggerUSec -p NextElapseUSecRealtime
+systemctl show constellation-attention.service \
+  -p ActiveState -p Result -p ExecMainCode -p ExecMainStatus \
+  -p ExecMainStartTimestamp -p ExecMainExitTimestamp
+sudo journalctl -u constellation-attention.service -n 50 --no-pager
+```
+
+For status 15, confirm `code=killed, status=15/TERM` in the journal.
+This means SIGTERM interrupted the process. Attention has no exit code 15.
+Check who stopped the pass and why. Finish any maintenance or interrupted
+site operation under its own recovery procedure and restore its dependencies.
+If the timer should be running and is inactive, run
+`sudo systemctl start constellation-attention.timer`. If active, leave it
+armed. The packaged timer schedules a pass every minute with a randomized
+delay of up to five seconds. No `reset-failed` or manual evaluation is needed.
+
+Repeat the checks after the next trigger. Match a later `LastTriggerUSec`
+to a new service start, successful completion and journal summary. Check
+that `report.json` has a new, current `evaluated_at` for that pass matching
+`state.json`'s `updated_at` (Unix seconds). A clean pass requires
+`exit_code` 0, `exit_class` `clean` and current configured inputs. Service
+success with `--service-exit` can still mean `3/input_error`. A site's
+`site-handlers.conf` can override `ExecStart` and omit that flag. Then
+an input fault fails the service with status 3 even if Estate accepts
+3 in the timer's `ok_status`. Inspect the effective command with
+`systemctl cat constellation-attention.service` and investigate the
+named input or any further failure in the report and journal.
+
+On a managed site, compare `constellation-site status` and the status page
+with the new report. Estate may still show the earlier failure until its
+next collection. Check the new estate row and the next evaluation that
+reads it. A clean pass can still find active conditions. Investigate those
+and any unresolved deliveries separately.
 
 ## Clock
 
@@ -1077,11 +1120,11 @@ key format (`{label}` alone) is resolved once as "no longer evaluated".
 
 These are operator acceptance items.
 
-- **Nothing watches the evaluator** except, when `[digest]` is configured,
-  the operator noticing a missing daily digest. A pass that cannot run (a malformed
-  `state.json`, which is never replaced; the lock; a clock that moved
-  backwards) exits 1 with no report and no notification, every minute,
-  indefinitely. An NQ
+- **Watch report age independently.** Estate can observe a failed last run
+  [through the timer](#resume-after-an-interrupted-pass) where configured.
+  A malformed `state.json`, a held lock or a clock that moved backwards
+  can cause repeated exit 1 with no new report or notification. Attention
+  never replaces malformed state. An NQ
   `nq.systemd_unit` watcher cannot see it, because the unit is inactive
   between passes. The liveness signal is the age of `report.json`
   (`evaluated_at`, rewritten by every completed pass): the status site or
