@@ -821,7 +821,7 @@ fn summarize(path: &Path) -> Result<Value, String> {
     }))
 }
 
-fn sync_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), String> {
     File::open(dir)
         .and_then(|directory| directory.sync_all())
         .map_err(|error| format!("{}: {error}", dir.display()))

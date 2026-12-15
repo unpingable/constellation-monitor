@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::config::{Config, Plan};
 use crate::external::{External, Failure};
 use crate::report::{Candidate, Selection, select_with_margin};
-use crate::status::publish_attempt;
+use crate::status::{publish_attempt, publish_dispatch_pending};
 use crate::store::{
     AbstentionWindow, Episode, IdleWindow, LAST_PASS_SCHEMA, LastPass, MAX_JOURNAL_BYTES,
     MAX_SEALED_JOURNALS, OpenError, Reasoning, State, Store, live_journal_bytes, read_last_pass,
@@ -142,7 +142,7 @@ pub fn run_pass_with(
                 now_ms(),
                 &error,
             );
-            publish_attempt(config, now_ms());
+            publish_attempt(config, now_ms(), false);
             drop(lock);
             return Err(error);
         }
@@ -160,7 +160,7 @@ pub fn run_pass_with(
                 (p.idle_unsummarized.clone(), p.repeat_unsummarized.clone())
             });
             record_store_fault(&store, &pass_id, pending, now_ms(), &error);
-            publish_attempt(config, now_ms());
+            publish_attempt(config, now_ms(), false);
             return Err(error);
         }
     };
@@ -180,10 +180,11 @@ pub fn run_pass_with(
         gap,
         last_abstain: None,
         quiet_at: None,
+        pending_publication_failed: false,
         phase: "considered",
     };
     let result = pass.run();
-    publish_attempt(config, now_ms());
+    publish_attempt(config, now_ms(), pass.pending_publication_failed);
     match result {
         Ok((summary, kind)) => {
             let record = pass.last_pass(&summary, kind);
@@ -354,6 +355,8 @@ struct Pass<'a> {
     repeat_pending: Option<AbstentionWindow>,
     /// When an idle or repeated pass judged itself so: its `at` everywhere.
     quiet_at: Option<u64>,
+    /// Do not turn an invalidation fault into a fresh clear at pass end.
+    pending_publication_failed: bool,
     /// Seconds between the previous pass and this one when that breaks the
     /// streaks (see [`predecessor`]); cleared once flushed.
     gap: Option<i64>,
@@ -940,7 +943,7 @@ impl Pass<'_> {
             .as_ref()
             .is_some_and(|e| e.dispatch_started)
         {
-            publish_attempt(self.config, self.now());
+            publish_attempt(self.config, self.now(), false);
         }
         Ok(())
     }
@@ -1527,6 +1530,17 @@ impl Pass<'_> {
                             return self.close("dispatch_not_accepted", json!({}));
                         }
                         Some("issuance_not_accepted") => {
+                            if self.now_seconds() >= episode.window_until {
+                                return self.close("window_expired_before_dispatch", json!({}));
+                            }
+                            // A crash after the fence must never leave a prior
+                            // clear visible. Recheck the window after fsync.
+                            if let Err(error) =
+                                publish_dispatch_pending(self.config, &self.active()?, self.now())
+                            {
+                                self.pending_publication_failed = true;
+                                return Err(error);
+                            }
                             if self.now_seconds() >= episode.window_until {
                                 return self.close("window_expired_before_dispatch", json!({}));
                             }

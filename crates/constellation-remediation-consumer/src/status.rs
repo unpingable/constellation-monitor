@@ -8,7 +8,7 @@
 //! still have headroom before operator custody is due, and whether a governed
 //! attempt it dispatched still awaits an exact settlement (from `state.json`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -200,7 +200,7 @@ fn attempt_settled(dir: &Path, generated: &str, condition: Option<&str>) -> Obse
     let path = dir.join("state.json");
     let state = match std::fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // Only a never-initialized directory can lack a state file.
+            // An empty directory has no evidence of prior use.
             // Even a damaged last pass or a lone journal is evidence of use.
             match std::fs::read_dir(dir) {
                 Err(error) => Err(format!("read state directory: {error}")),
@@ -270,23 +270,27 @@ fn attempt_settled(dir: &Path, generated: &str, condition: Option<&str>) -> Obse
 
 const ATTEMPT_SETTLED: &str = "remediation.consumer.attempt-settled";
 
-/// Called under the pass lock. Only the settlement observation leaves the
-/// private directory. A projection fault cannot change dispatch or recovery.
-pub(crate) fn publish_attempt(config: &crate::Config, now_ms: u64) {
-    let dir = &config.consumer.state_dir;
-    if !config
+fn publication_enabled(config: &crate::Config) -> bool {
+    let packaged = Path::new("/var/lib/constellation-remediation/consumer");
+    config
         .consumer
         .publish_attempt_status
-        .unwrap_or(dir == Path::new("/var/lib/constellation-remediation/consumer"))
-    {
-        return;
-    }
-    let Some(mut name) = dir.file_name().map(std::ffi::OsStr::to_owned) else {
-        return;
-    };
+        .unwrap_or(config.consumer.state_dir == packaged)
+}
+
+fn attempt_path(dir: &Path) -> Option<PathBuf> {
+    let mut name = dir.file_name()?.to_owned();
     name.push(".status.json");
-    let path = dir.with_file_name(name);
-    let observed = attempt_settled(dir, &stamp(now_ms), Some(&config.condition_id()));
+    Some(dir.with_file_name(name))
+}
+
+fn write_attempt(
+    path: &Path,
+    config: &crate::Config,
+    state: &str,
+    observed_at: &str,
+    facts: Value,
+) -> Result<(), String> {
     // Parser errors may quote private state. Keep diagnostics in --status.
     let report = json!({
         "schema": "constellation.remediation-consumer.attempt-status/v1",
@@ -294,13 +298,84 @@ pub(crate) fn publish_attempt(config: &crate::Config, now_ms: u64) {
         "id": ATTEMPT_SETTLED,
         "observation": {
             "observation_present": true,
-            "local_state": observed.state,
-            "observed_at": observed.observed_at,
+            "local_state": state,
+            "observed_at": observed_at,
             "valid_for_seconds": PASS_FRESH_SECONDS,
-            "facts": observed.facts,
+            "facts": facts,
         },
     });
-    if let Err(error) = crate::store::replace_atomic(&path, report.to_string().as_bytes(), true) {
+    crate::store::replace_atomic(path, report.to_string().as_bytes(), true)
+}
+
+/// Under the pass lock, retire any prior clear before saving the dispatch
+/// fence. The attempt ID will only be known after AG accepts dispatch.
+pub(crate) fn publish_dispatch_pending(
+    config: &crate::Config,
+    episode: &crate::store::Episode,
+    now_ms: u64,
+) -> Result<(), String> {
+    let path = attempt_path(&config.consumer.state_dir)
+        .ok_or("cannot determine dispatch pending status path")?;
+    if !publication_enabled(config) {
+        // The site still reads a leftover publication. An opted-out store
+        // has no authority to replace or remove that sibling.
+        return match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("cannot check {}: {e}", path.display())),
+            Ok(_) => Err(format!(
+                "publication disabled but {} remains",
+                path.display()
+            )),
+        };
+    }
+    if episode.condition_id != config.condition_id() {
+        return Err("cannot publish dispatch pending for another enrollment".into());
+    }
+    let facts = json!({
+        "episode": episode.episode,
+        "campaign": episode.campaign,
+        "issuance": episode.issuance,
+        "phase": "dispatch_pending",
+        "window_until": episode.window_until,
+    });
+    if let Err(error) = write_attempt(&path, config, "ABSENT", &stamp(now_ms), facts) {
+        // Even when replacement fails (e.g. out of space), try to leave
+        // UNKNOWN. Removal never authorizes dispatch after a failed write.
+        let fault = format!("cannot publish dispatch pending: {error}");
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                let parent = path.parent().ok_or_else(|| format!("{fault}; no parent"))?;
+                crate::store::sync_dir(parent)
+                    .map_err(|e| format!("{fault}; cannot sync removal: {e}"))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{fault}; cannot remove previous status: {e}")),
+        }
+        return Err(fault);
+    }
+    Ok(())
+}
+
+/// After the fence, projection failures must never interrupt recovery.
+pub(crate) fn publish_attempt(config: &crate::Config, now_ms: u64, pending_failed: bool) {
+    if !publication_enabled(config) {
+        return;
+    }
+    let Some(path) = attempt_path(&config.consumer.state_dir) else {
+        return;
+    };
+    let at = stamp(now_ms);
+    let (state, facts) = if pending_failed {
+        ("UNKNOWN", json!({}))
+    } else {
+        let obs = attempt_settled(
+            &config.consumer.state_dir,
+            &at,
+            Some(&config.condition_id()),
+        );
+        (obs.state, obs.facts)
+    };
+    if let Err(error) = write_attempt(&path, config, state, &at, facts) {
         eprintln!("cannot publish attempt status: {error}");
     }
 }

@@ -1919,17 +1919,146 @@ fn publishes_attempt_through_reconciliation_and_state_fault() {
     assert_eq!(published(&harness)["local_state"], "UNKNOWN");
 }
 
-#[test]
-fn publishes_attempt_even_if_killed_during_dispatch() {
+fn after_idle_publication() -> Harness {
     let harness = Harness::new();
+    clear(&harness);
+    assert_eq!(harness.result(), "abstained");
+    let obs = published(&harness);
+    assert_eq!(obs["local_state"], "PRESENT");
+    let at = time::OffsetDateTime::parse(
+        obs["observed_at"].as_str().unwrap(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    assert!((0..120).contains(&(now_s() - at.unix_timestamp())));
+    harness.write_report(&Report::default());
+    harness
+}
+
+// Stop at a clock read without returning through the pass's final publisher.
+// The first clock read after saving the fence precedes the AG dispatch call.
+fn stop_at_fence(after_save: bool) {
+    let harness = after_idle_publication();
+    let config = harness.config();
+    let stopped = std::panic::catch_unwind(|| {
+        run_pass(&config, &|| {
+            let fenced = harness.state()["active"]["dispatch_started"] == true;
+            if fenced || (!after_save && published(&harness)["local_state"] != "PRESENT") {
+                panic!("stop at dispatch fence");
+            }
+            now_ms()
+        })
+    });
+    let stop = stopped.unwrap_err();
+    assert_eq!(stop.downcast_ref::<&str>(), Some(&"stop at dispatch fence"));
+    let active = &harness.state()["active"];
+    assert_eq!(active["dispatch_started"], after_save);
+    assert_eq!(harness.count("ag dispatch"), 0);
+    let obs = published(&harness);
+    assert_eq!(obs["local_state"], "ABSENT");
+    assert_eq!(obs["facts"]["episode"], active["episode"]);
+    assert_eq!(obs["facts"]["phase"], "dispatch_pending");
+}
+
+#[test]
+fn dispatch_publication_before_fence_save() {
+    stop_at_fence(false);
+}
+
+#[test]
+fn dispatch_publication_after_fence_save_before_ag() {
+    stop_at_fence(true);
+}
+
+#[test]
+fn dispatch_publication_survives_failed_updates_after_save() {
+    let harness = after_idle_publication();
+    let config = harness.config();
+    let temporary = harness.path(&format!(".state.status.json.{}.tmp", std::process::id()));
+    let stopped = std::panic::catch_unwind(|| {
+        run_pass(&config, &|| {
+            if harness.effects() == 1 {
+                panic!("stop after AG dispatch");
+            }
+            if harness.state()["active"]["dispatch_started"] == true {
+                fs::create_dir_all(&temporary).unwrap();
+            }
+            now_ms()
+        })
+    });
+    let stop = stopped.unwrap_err();
+    assert_eq!(stop.downcast_ref::<&str>(), Some(&"stop after AG dispatch"));
+    assert!(temporary.is_dir());
+    assert_eq!(harness.count("ag dispatch"), 1);
+    assert_eq!(published(&harness)["local_state"], "ABSENT");
+}
+
+#[test]
+fn dispatch_publication_transient_failure_does_not_reissue_clear() {
+    let harness = after_idle_publication();
+    let temporary = harness.path(&format!(".state.status.json.{}.tmp", std::process::id()));
+    fs::create_dir(&temporary).unwrap();
+    let path = harness.path("state.status.json");
+    let result = run_pass(&harness.config(), &|| {
+        // Let the final publisher succeed if it tries to restore a clear.
+        if !path.try_exists().unwrap() && temporary.is_dir() {
+            fs::remove_dir(&temporary).unwrap();
+        }
+        now_ms()
+    });
+    assert!(result.is_err());
+    assert_eq!(harness.count("ag dispatch"), 0);
+    assert!(!temporary.exists());
+    assert_eq!(published(&harness)["local_state"], "UNKNOWN");
+}
+
+#[test]
+fn dispatch_publication_failure_prevents_fence_and_effect() {
+    let harness = after_idle_publication();
+    // Block the exclusive temporary file, leaving the original clear readable.
+    let temporary = harness.path(&format!(".state.status.json.{}.tmp", std::process::id()));
+    fs::create_dir(&temporary).unwrap();
+    let result = run_pass(&harness.config(), &now_ms);
+    assert_eq!(harness.count("ag dispatch"), 0);
+    assert_eq!(harness.effects(), 0);
+    assert_eq!(harness.state()["active"]["dispatch_started"], false);
+    assert!(result.unwrap_err().contains("dispatch pending"));
+    assert_eq!(last_pass(&harness)["result"], "fault");
+    assert!(!harness.path("state.status.json").try_exists().unwrap());
+    fs::remove_dir(temporary).unwrap();
+    assert_eq!(harness.result(), "completed");
+    assert_eq!(harness.effects(), 1);
+    assert_eq!(published(&harness)["local_state"], "PRESENT");
+}
+
+#[test]
+fn dispatch_publication_survives_kill_after_effect() {
+    let harness = after_idle_publication();
     harness.control("crash_in_dispatch", "");
     assert!(harness.run().is_none());
+    assert_eq!(harness.effects(), 1);
     let obs = published(&harness);
     assert_eq!(obs["local_state"], "ABSENT");
     assert_eq!(
         obs["facts"]["episode"],
         harness.state()["active"]["episode"]
     );
+}
+
+#[test]
+fn dispatch_publication_cannot_be_disabled_over_an_existing_clear() {
+    let harness = after_idle_publication();
+    let mut config = harness.config();
+    config.consumer.publish_attempt_status = Some(false);
+    let result = run_pass(&config, &now_ms);
+    assert_eq!(harness.count("ag dispatch"), 0);
+    assert_eq!(harness.state()["active"]["dispatch_started"], false);
+    assert!(result.unwrap_err().contains("publication disabled"));
+    // A custom store without a publication can still dispatch privately.
+    fs::remove_file(harness.path("state.status.json")).unwrap();
+    assert_eq!(run_pass(&config, &now_ms).unwrap().result, "completed");
+    assert_eq!(harness.effects(), 1);
+    assert!(!harness.path("state.status.json").try_exists().unwrap());
 }
 
 #[test]

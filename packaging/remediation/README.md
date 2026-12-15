@@ -41,17 +41,31 @@ custody before interpreting the absence of an active episode.
 
 With the packaged state directory, each pass holding the lock atomically
 publishes the settlement observation to
-`/var/lib/constellation-remediation/consumer.status.json` (0644). It also
-publishes the dispatch fence before calling AG and updates the attempt ID
-when recorded. The site CLI and page can read this file while the consumer
-directory stays 0700. Only the site, concern ID, clock, lifetime, judgment
-and attempt facts are public. Keep the parent root-owned and readable by
-the renderer. Publication errors go to stderr and never direct recovery.
-The observation expires 120 seconds after `observed_at`.
+`/var/lib/constellation-remediation/consumer.status.json` (0644). The site
+CLI and page can read this file while the consumer directory stays 0700.
+Only the site, concern ID, clock, lifetime, judgment and attempt facts are
+public. Keep the parent root-owned and readable by the renderer.
+
+Before saving `dispatch_started`, the consumer replaces any clear with
+`ABSENT` in phase `dispatch_pending`, naming the episode. It syncs the file
+and parent directory before committing the fence. A crash here can leave a
+pending episode even if AG never received the dispatch. If publication
+fails, the pass reports a fault and stops before dispatch. It tries to
+remove the previous status and reports `UNKNOWN` if publication resumes
+at pass end. After the fence the consumer publishes the attempt ID when
+known. Later publication errors go to stderr and do not interrupt recovery.
+
+The site reads a snapshot. If private state becomes unreadable after a
+`PRESENT` publication, the site can still show that clear until the next
+successful update or expiry, at most 120 seconds from `observed_at`.
+The same limit applies if storage prevents both replacement and removal.
+Use `--status` to inspect the private state directly.
 
 Custom state directories require `publish_attempt_status = true` under
 `[consumer]` to publish a sibling named `<directory>.status.json`. The
-installed site expects the packaged path. The read-only status command
+installed site expects the packaged path. Disabling publication while a
+sibling remains blocks new dispatches. The site still reads that file and
+an opted-out consumer leaves it untouched. The read-only status command
 does not refresh the publication.
 
 `--check-config` reports the journal byte and generation bounds and the
