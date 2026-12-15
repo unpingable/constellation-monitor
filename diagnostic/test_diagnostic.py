@@ -104,6 +104,19 @@ class DiagnosticTest(unittest.TestCase):
         self.assertEqual(len(result["bins"]["probably_wrong"]), 1)
         self.assertFalse(result["bins"]["checked_not_wrong_within_scope"])
 
+    def test_attention_with_empty_inputs_is_unknown(self):
+        for code, exit_class in [(0, "clean"), (3, "no_inputs")]:
+            with self.subTest(exit_class=exit_class):
+                self.write("attention.json", {"schema": "constellation.attention_report.v1", "evaluated_at": "2026-10-20T00:00:00Z",
+                                              "inputs": [], "conditions": [], "exit_code": code, "exit_class": exit_class})
+                result = self.run_diagnostic()
+                findings = [f for f in result["bins"]["unknown"] if f["subject"] == "attention.input"]
+                self.assertEqual(len(findings), 1)
+                self.assertIn("no attention inputs were evaluated", findings[0]["statement"])
+                if code:
+                    self.assertIn("no_inputs (exit 3)", findings[0]["statement"])
+                (self.root / "record.json").unlink()
+
     def test_attention_stale_active_is_unknown(self):
         self.write("attention.json", {"schema": "constellation.attention_report.v1", "evaluated_at": "2026-10-19T00:00:00Z",
                                      "conditions": [{"id": "site:test", "active": True, "observation": "present"}]})

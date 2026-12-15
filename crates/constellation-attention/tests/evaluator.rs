@@ -958,7 +958,10 @@ fn report_includes_intent_log_failure_in_the_same_pass() {
 #[test]
 fn repeated_fatal_passes_preserve_the_last_completed_report() {
     let mut harness = Harness::new();
-    harness.raw("[digest]\nat_utc = \"13:00\"\n");
+    harness
+        .host_posture("root")
+        .raw("[digest]\nat_utc = \"13:00\"\n");
+    set(&harness, "root", ProjectedStateV1::Healthy, T0);
     assert_eq!(harness.evaluate(T0)["exit_code"], 0);
     let prior = fs::read(harness.path("state/report.json")).unwrap();
     fs::create_dir(harness.path("state/digest-intent.json")).unwrap();
@@ -6988,6 +6991,62 @@ fn persistent_incidents_follow_trigger_order_and_leave_report_and_digest_on_reso
         "{summary}"
     );
     assert!(!summary.contains("host-swap-exhausted"), "{summary}");
+}
+
+#[test]
+fn no_inputs_are_unavailable_in_cli_and_report() {
+    for (arguments, report_path) in [
+        ([].as_slice(), "state/report.json"),
+        (["--service-exit"].as_slice(), "state/report.json"),
+        (["--dry-run"].as_slice(), "state/dry-run/report.json"),
+    ] {
+        let harness = Harness::new();
+        let output = harness.evaluate_at(T0, arguments);
+        let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let report: Value =
+            serde_json::from_slice(&fs::read(harness.path(report_path)).unwrap()).unwrap();
+        assert_eq!(output.status.code(), Some(3), "{arguments:?}: {summary}");
+        assert_eq!(summary["exit_code"], 3);
+        assert_eq!(summary["exit_class"], "no_inputs");
+        assert_eq!(summary["inputs"], 0);
+        assert_eq!(summary["conditions"], 0);
+        assert_eq!(report["exit_code"], summary["exit_code"]);
+        assert_eq!(report["exit_class"], summary["exit_class"]);
+        assert_eq!(report["inputs"], json!([]));
+        assert_eq!(report["conditions"], json!([]));
+        assert_eq!(report["first_error"], "no attention inputs were evaluated");
+    }
+}
+
+#[test]
+fn no_inputs_are_named_in_the_digest() {
+    let mut harness = Harness::new();
+    harness.raw("[inputs]\n[digest]\nat_utc = \"12:00\"\n");
+    let report = harness.evaluate(T0);
+    let summary = report["digest"]["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("No attention inputs were evaluated"),
+        "{summary}"
+    );
+    assert!(!summary.contains("All inputs current"), "{summary}");
+}
+
+#[test]
+fn configured_missing_estate_is_still_an_input_error() {
+    let mut harness = Harness::new();
+    let missing = harness.path("missing-estate.json");
+    harness.raw(&format!(
+        "[inputs.estate]\npath = \"{}\"",
+        missing.display()
+    ));
+    let output = harness.evaluate_at(T0, &[]);
+    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(summary["exit_class"], "input_error");
+    let report = harness.report();
+    assert_eq!(report["exit_class"], "input_error");
+    assert_eq!(report["exit_code"], 3);
+    assert_eq!(report["inputs"][0]["status"], "unavailable");
 }
 
 #[test]

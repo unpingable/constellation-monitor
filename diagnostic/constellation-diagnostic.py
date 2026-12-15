@@ -304,7 +304,13 @@ class Investigation:
                             "--since=@" + str(int(self.now - args.window)), "--unit=" + u]))
         attention = self.document("attention", args.attention, "constellation.attention_report.v1", "evaluated_at")
         if attention:
-            if attention.get("exit_code") in (3, 4):
+            no_inputs = attention.get("exit_class") == "no_inputs"
+            empty_inputs = no_inputs or attention.get("inputs") == []
+            if empty_inputs:
+                outcome = f"no_inputs (exit {attention.get('exit_code')}), " if no_inputs else ""
+                self.finding("unknown", "attention.input", f"{outcome}no attention inputs were evaluated",
+                             ["attention"], "Check the Attention configuration and input acquisition.")
+            elif attention.get("exit_code") in (3, 4):
                 self.finding("probably_wrong", "attention.delivery" if attention.get("exit_code") == 4 else "attention.input",
                              "Attention %s (exit %s); delivery_class=%s; delivery=%s; %s" % (
                                  attention.get("exit_class", "unknown"), attention["exit_code"],
@@ -312,7 +318,7 @@ class Investigation:
                                  attention.get("first_error") or ""),
                              ["attention"], "Inspect report.json and the evaluator unit result; delivery does not change condition observations.")
             matched = False
-            for condition in attention.get("conditions", [])[:1000]:
+            for condition in ([] if empty_inputs else attention.get("conditions", [])[:1000]):
                 identity = condition.get("id")
                 if args.condition and identity != args.condition:
                     continue

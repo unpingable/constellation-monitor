@@ -495,13 +495,14 @@ with each new intent recorded as `unknown` without a notification id. Then:
   refusal `network_dispatch_not_explicitly_enabled` and sends nothing; those
   are not retried and are not counted as failures.
 
-A pass exits 3 when any input was not readable or current or carries a
-rejected definition, any retained delivery is not accepted (other than
-deliberate refusals), or a trigger was dropped. The packaged unit runs
-`evaluate --service-exit`. A successfully published input-only fault is
-process success in this mode and remains `input_error` with exit code 3 in
-the report and journal summary. A delivery failure, combined failure or
-fatal evaluator error fails the unit.
+A pass exits 3 when it evaluates zero inputs, any configured input was not
+readable or current or carries a rejected definition, any retained delivery is
+unaccepted (other than deliberate refusals), or a trigger was dropped. The
+packaged unit runs `evaluate --service-exit`. A successfully published
+`input_error` for a configured input returns process success in this mode.
+The report and journal summary still record exit code 3. A pass with zero
+evaluated inputs, a delivery failure, a combined failure or a fatal evaluator
+error fails the unit.
 
 ## Clock
 
@@ -543,13 +544,19 @@ can drive the clock.)
 evaluator error. Service mode separates units that keep publishing an
 input fault from a failed evaluator or delivery.
 
-Completed passes record `exit_code`, `exit_class` (`clean`, `input_error`,
-`delivery_error`, or `input_and_delivery_error`), and `first_error` (one line,
-or null on success). The first failure follows report order: inputs, intents,
-dropped triggers, unresolved deliveries, digest, then `intent_log_error` (null
-unless the append failed). A successful retry clears the error. Intent-log
-append finishes before the completed report is published, so a failed append
-cannot leave a fresh report claiming clean completion.
+Completed passes record `exit_code`, `exit_class` (`clean`, `no_inputs`,
+`input_error`, `delivery_error`, or `input_and_delivery_error`), and
+`first_error` (one line, or null on success). An empty `inputs` array means
+input coverage is unavailable. The report and CLI summary use `3/no_inputs`
+and the process exits 3 in both normal and service mode. A configured but
+unreadable estate remains an input fault. Any delivery failures on an empty
+pass are still recorded in the delivery fields.
+
+The first failure follows report order, starting with input coverage and then
+inputs, intents, dropped triggers, unresolved deliveries, digest and
+`intent_log_error` (null unless the append failed). A successful retry clears
+the error. Intent-log append finishes before the completed report is
+published, so a failed append cannot leave a fresh report claiming clean completion.
 
 A pass that fails before preparing its full report for publication leaves any
 prior report and `evaluated_at` unchanged, or writes no report if none existed.

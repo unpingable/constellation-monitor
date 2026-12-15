@@ -171,7 +171,9 @@ fn summary(
         .map(|input| format!("{} ({})", input.label, input.causes.join(", ")))
         .collect();
     let mut text = format!("DIGEST {site} {}: ", day(now));
-    if !not_current.is_empty() {
+    if inputs.is_empty() {
+        text.push_str("No attention inputs were evaluated. ");
+    } else if !not_current.is_empty() {
         text.push_str("Inputs not current: ");
         let faults = not_current.join("; ");
         if faults.len() > INPUT_FAULT_DETAILS_MAX {
@@ -258,7 +260,7 @@ fn summary(
         text.push_str(". Rejected definitions: ");
         text.push_str(&rejected.join("; "));
     }
-    if not_current.is_empty() {
+    if !inputs.is_empty() && not_current.is_empty() {
         text.push_str(". All inputs current.");
     }
     if text.len() > SUMMARY_MAX {

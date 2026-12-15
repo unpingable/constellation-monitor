@@ -93,6 +93,19 @@ class MonitoredTest(unittest.TestCase):
                 self.assertIn(outcome, row['state'])
                 self.assertIn(delivery_class, m.render(doc))
 
+    def test_attention_with_empty_inputs_is_unknown(self):
+        for code, exit_class in [(0, 'clean'), (3, 'no_inputs')]:
+            with self.subTest(exit_class=exit_class):
+                self.edit('report.json', lambda d: d.update(inputs=[], conditions=[],
+                          exit_code=code, exit_class=exit_class))
+                doc = self.build()
+                row = next(r for r in doc['components'] if r['service'] == 'constellation-attention.timer')
+                self.assertIn('unknown', row['state'])
+                self.assertIn('no attention inputs were evaluated', row['state'])
+                self.assertIn('unknown', self.service()['state'])
+                if code:
+                    self.assertIn('no_inputs (exit 3)', row['state'])
+
     def test_operator_finds_degraded_service_and_what_would_tell_them(self):
         row = self.service()
         self.assertEqual(row['verdict'], 'DEGRADED')

@@ -41,7 +41,7 @@ pub struct PassOptions {
 
 pub struct PassResult {
     pub report: Value,
-    /// 0 clean; 3 an input was not current/readable or a delivery was not accepted.
+    /// 0 for a clean pass, 3 for missing inputs, input faults or delivery faults.
     pub exit_code: i32,
 }
 
@@ -1423,16 +1423,12 @@ fn evaluate_locked(
         eprintln!("{error}");
         delivery_problem = true;
     }
-    let exit_code = if input_problem || delivery_problem {
-        3
-    } else {
-        0
-    };
-    let exit_class = match (input_problem, delivery_problem) {
-        (false, false) => "clean",
-        (true, false) => "input_error",
-        (false, true) => "delivery_error",
-        (true, true) => "input_and_delivery_error",
+    let (exit_code, exit_class) = match (read.reports.is_empty(), input_problem, delivery_problem) {
+        (true, _, _) => (3, "no_inputs"),
+        (false, false, false) => (0, "clean"),
+        (false, true, false) => (3, "input_error"),
+        (false, false, true) => (3, "delivery_error"),
+        (false, true, true) => (3, "input_and_delivery_error"),
     };
     let report = json!({
         "schema": REPORT_SCHEMA,
@@ -1474,6 +1470,9 @@ fn evaluate_locked(
 fn first_pass_error(report: &Value) -> Option<String> {
     if report["exit_code"] == 0 {
         return None;
+    }
+    if report["exit_class"] == "no_inputs" {
+        return Some("no attention inputs were evaluated".to_owned());
     }
     let input = report["inputs"]
         .as_array()

@@ -384,6 +384,11 @@ def build(args, now):
         fault['estate'] = 'unknown: acquisition does not match current registry bytes'
     if report.get('dry_run'):
         fault['attention_report'] = 'unknown: report is a dry run'
+    if not fault['attention_report']:
+        if report.get('exit_class') == 'no_inputs':
+            fault['attention_report'] = 'unknown: no_inputs (exit %s), no attention inputs were evaluated' % report.get('exit_code')
+        elif report.get('inputs') == []:
+            fault['attention_report'] = 'unknown: no attention inputs were evaluated'
     for name, key in (('registry', 'services'), ('estate', 'services'), ('attention_report', 'conditions')):
         try:
             rows(data[name], key)
