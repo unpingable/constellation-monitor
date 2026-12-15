@@ -175,6 +175,8 @@ def verify_staged_inputs(receipt_path,out_dir):
 def reuse(receipt_path,bin_dir,out_dir):
     """Verify inherited data; never pretend the producer's Cargo ran again."""
     receipt=verify(receipt_path,bin_dir);verify_production_inputs(receipt)
+    frozen = receipt['existing_build_identity']
+    identity.checked_pair(bin_dir, frozen['architecture'], frozen)
     copied=dict(receipt)
     copied['production_inputs']=stage_production_inputs(receipt['production_inputs'],out_dir)
     copied['selection_inherited_from']={'path':str(Path(receipt_path).resolve()),'sha256':digest(receipt_path),'scope':'Prior actual production/freeze data; not commands executed by this continuation'}

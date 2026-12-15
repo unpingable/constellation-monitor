@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Assemble constellation-host-posture_VERSION_ARCH.deb from release binaries.
 # Usage: packaging/build-deb.sh VERSION ARCH BIN_DIR OUT_DIR
-# Required: NQ_REPO and NQ_BUILD_RECORD for the paired nq-ng build.
+# Required: NQ_REPO, NQ_BUILD_RECORD and NQ_DEB for the paired nq-ng build.
 # Optional: QUAL_INPUT_DIR=<qualification output for the frozen BIN_DIR>
 #   recorded from the check commands actually run against BIN_DIR's source;
 #   installed under /usr/lib/constellation-host-posture/qualification-input/.
@@ -22,7 +22,7 @@ install -d -m 0755 "$d/DEBIAN" "$d/usr/bin" "$d/lib/systemd/system" "$d/usr/shar
 install -m 0755 "$bin_dir/constellation-host-posture" "$bin_dir/constellation-status" "$bin_dir/pulse-nq-load-support" "$bin_dir/pulse-nq-filesystem-support" "$d/usr/bin/"
 # The load-support binary selects its role from its invoked name.
 for n in pulse-load-pressure-producer pulse-load-pressure-receiver pulse-support-resolver; do ln -s pulse-nq-load-support "$d/usr/bin/$n"; done
-python3 "$root/packaging/record-build-identity.py" "$d/usr/bin" "$version" "$arch" "$d/usr/share/doc/constellation-host-posture/build-identity.json"
+nq_version=$(python3 "$root/packaging/record-build-identity.py" "$d/usr/bin" "$version" "$arch" "$d/usr/share/doc/constellation-host-posture/build-identity.json")
 install -m 0644 "$root/docs/nq-host-load-pressure-support-v1.md" "$root/docs/nightshift-filesystem-support-v1.md" "$d/usr/share/doc/constellation-host-posture/"
 install -m 0644 "$root/packaging/systemd/constellation-host-posture.service" "$d/lib/systemd/system/"
 install -m 0644 "$root/crates/constellation-host-posture/examples/host-posture.toml" "$d/usr/share/doc/constellation-host-posture/host-posture.toml.example"
@@ -37,7 +37,6 @@ if [[ -n "${QUAL_INPUT_DIR:-}" ]]; then
   chmod -R u=rwX,go=rX "$d/usr/lib/constellation-host-posture/qualification-input/production-input"
   [[ -d "$QUAL_INPUT_DIR/run" ]] && cp -r "$QUAL_INPUT_DIR/run" "$d/usr/lib/constellation-host-posture/qualification-input/run" && chmod -R u=rwX,go=rX "$d/usr/lib/constellation-host-posture/qualification-input/run"
 fi
-nq_version=$(python3 "$root/packaging/check-nq-pair.py" "$arch" "$d/usr/bin")
 sed -e "s/@NQ_DEB_VERSION@/$nq_version/g" -e "s/@VERSION@/$version/g" -e "s/@ARCH@/$arch/g" "$root/packaging/debian/control.in" > "$d/DEBIAN/control"
 for s in postinst prerm postrm; do install -m 0755 "$root/packaging/debian/$s" "$d/DEBIAN/$s"; done
 if [[ -n "${QUAL_INPUT_DIR:-}" ]]; then

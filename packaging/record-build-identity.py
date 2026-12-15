@@ -2,12 +2,17 @@
 """Verify the staged Host-posture helper cohort and record its exact executable bytes."""
 
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+
+SPEC = importlib.util.spec_from_file_location("pair", Path(__file__).with_name("check-nq-pair.py"))
+pair = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(pair)
 
 BINARIES = ("constellation-status", "pulse-nq-load-support", "pulse-nq-filesystem-support")
 ALIASES = ("pulse-load-pressure-producer", "pulse-load-pressure-receiver", "pulse-support-resolver")
@@ -67,7 +72,17 @@ def validate_host_info(info,version,target,rustc,debug,architecture):
     return expected
 
 
-def record(binary_dir, package_version, architecture):
+def checked_pair(binary_dir, architecture, frozen=None):
+    try:
+        selected = pair.check(architecture, binary_dir)
+        if frozen is not None and selected != frozen.get("nq_package"):
+            raise ValueError("NQ package differs from frozen qualification")
+        return selected
+    except (KeyError, TypeError, ValueError, OSError) as error:
+        raise ValueError(f"NQ pairing refused: {error}") from error
+
+
+def record(binary_dir, package_version, architecture, frozen=None):
     source = os.environ.get("MONITOR_SOURCE_COMMIT", "")
     build_id = os.environ.get("MONITOR_BUILD_IDENTITY", "")
     if not re.fullmatch(r"[0-9a-f]{40}", source):
@@ -141,6 +156,7 @@ def record(binary_dir, package_version, architecture):
         "architecture": architecture,
         "source_commit": source,
         "build_id": build_id,
+        "nq_package": checked_pair(binary_dir, architecture, frozen),
         "executables": executables,
         "aliases": aliases,
     }
@@ -154,8 +170,15 @@ def main():
     if len(sys.argv) != 5:
         raise ValueError("usage: record-build-identity.py STAGED_BIN_DIR VERSION ARCH OUTPUT")
     binary_dir, version, architecture, output = sys.argv[1:]
-    receipt = record(binary_dir, version, architecture)
+    qual = os.environ.get("QUAL_INPUT_DIR")
+    frozen = None
+    if qual:
+        frozen = json.loads((Path(qual) / "frozen-cohort.json").read_bytes())["existing_build_identity"]
+        if not isinstance(frozen, dict):
+            raise ValueError("missing frozen build identity")
+    receipt = record(binary_dir, version, architecture, frozen)
     Path(output).write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
+    print(receipt["nq_package"]["package_version"])
 
 
 if __name__ == "__main__":

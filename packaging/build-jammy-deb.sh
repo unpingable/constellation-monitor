@@ -22,7 +22,7 @@
 # run with --network=none. The builder image is
 # constellation-packager:1.94.0-v1 (Ubuntu 22.04, Rust 1.94.0).
 #
-# Required: NQ_REPO and NQ_BUILD_RECORD from the paired nq-ng build.
+# Required: NQ_REPO, NQ_BUILD_RECORD and NQ_DEB from the paired nq-ng build.
 # Environment: CONTAINER_ENGINE (podman), BUILD_IMAGE, BUILD_MEMORY (8g),
 # BUILD_JOBS (8).
 set -euo pipefail
@@ -41,6 +41,7 @@ commit=$(git -C "$repo" rev-parse --verify "${commit_arg}^{commit}")
 nq_version=$(git -C "$repo" show "$commit:packaging/check-nq-pair.py" | python3 - amd64)
 nq_git=$(git -C "$NQ_REPO" rev-parse --path-format=absolute --git-common-dir)
 nq_record=$(realpath "$NQ_BUILD_RECORD")
+nq_deb=$(realpath "$NQ_DEB")
 mkdir -p -- "$work"; work=$(cd -- "$work" && pwd -P)
 src=$work/src-$commit out=$work/out/$version
 rm -rf -- "$src" "$out"; mkdir -p -- "$src" "$out" "$src/.cargo-home"
@@ -60,7 +61,7 @@ run() {
 # Per-crate vendoring loses those inputs.
 run host "$image" cargo fetch --locked
 run none -e MONITOR_SOURCE_COMMIT="$commit" -e MONITOR_BUILD_IDENTITY="$build_id" -e SOURCE_DATE_EPOCH="$epoch" \
-    -v "$nq_git:/nq.git:ro" -v "$nq_record:/nq-build.json:ro" \
+    -v "$nq_git:/nq.git:ro" -v "$nq_record:/nq-build.json:ro" -v "$nq_deb:/nq.deb:ro" -e NQ_DEB=/nq.deb \
     -e NQ_REPO=/nq.git -e NQ_BUILD_RECORD=/nq-build.json -e NQ_DEB_VERSION="$nq_version" \
     -e CONSTELLATION_HOST_POSTURE_SOURCE_REPOSITORY=constellation-monitor \
     -e CONSTELLATION_HOST_POSTURE_SOURCE_COMMIT="$commit" \
@@ -99,6 +100,7 @@ print(json.dumps({
     "schema": "constellation.host_posture_package_build_record.v1",
     "source_commit": commit, "package_version": version, "build_id": build_id,
     "package": pathlib.Path(deb).name,
+    "nq_package": cohort["nq_package"],
     "package_sha256": "sha256:" + hashlib.sha256(pathlib.Path(deb).read_bytes()).hexdigest(),
     "builder_image": image, "builder_image_id": image_id, "toolchain": toolchain,
     "source_tree_digest": "sha256:" + tree, "cargo_lock_digest": "sha256:" + lock,

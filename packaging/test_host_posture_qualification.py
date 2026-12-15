@@ -248,6 +248,38 @@ elif args[0]=='test':
                     else:self.assertEqual(actual,expected['sha256'])
                 self.out=previous
 
+    def test_changed_nq_file_refuses_qualification_and_reuse(self):
+        result = self.run_pipeline()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        original = self.out / "frozen-cohort.json"
+        self.fixture.deb.write_bytes(b"same version, different bytes")
+        for name, trace, options in [
+            ("fresh", "3-freeze.stderr", {}),
+            ("reuse", "2-reused-selection.stderr", {"QUAL_REUSE_FROZEN_COHORT": str(original)}),
+        ]:
+            with self.subTest(name=name):
+                self.out = self.root / name
+                result = self.run_pipeline(**options)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((self.out / "results.json").exists())
+                self.assertIn("SHA-256 mismatch", (self.out / "run" / trace).read_text())
+
+    def test_replacing_both_nq_record_and_file_after_qualification_refuses_assembly(self):
+        import hashlib
+        result = self.run_pipeline()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = Path(self.env["NQ_BUILD_RECORD"])
+        self.fixture.deb.write_bytes(b"another build")
+        digest = "sha256:" + hashlib.sha256(self.fixture.deb.read_bytes()).hexdigest()
+        record.write_text(record.read_text().replace(self.fixture.digest, digest))
+        output = self.root / "packages"
+        result = subprocess.run(["bash", HELPER.with_name("build-deb.sh"), "0.1.0", "amd64",
+                                 self.out / "frozen-bin", output], capture_output=True, text=True,
+                                env=dict(self.env, QUAL_INPUT_DIR=str(self.out)))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("differs from frozen qualification", result.stderr)
+        self.assertFalse(list(output.glob("*.deb")))
+
     def test_substituted_packaged_production_data_refuses(self):
         result=self.run_pipeline()
         self.assertEqual(result.returncode,0,result.stderr)
@@ -279,6 +311,8 @@ elif args[0]=='test':
         package=subprocess.run(['bash',str(HELPER.with_name('build-deb.sh')),'0.1.0+test.1','amd64',str(frozen),str(package_out)],env=dict(self.env,QUAL_INPUT_DIR=str(self.out)),capture_output=True,text=True)
         self.assertEqual(package.returncode,0,package.stderr)
         sidecar=json.loads((package_out/'constellation-host-posture_0.1.0+test.1_amd64.build-identity.json').read_text())
+        self.assertEqual(sidecar["nq_package"], receipt["existing_build_identity"]["nq_package"])
+        self.assertEqual(sidecar["nq_package"]["package_sha256"], self.fixture.digest)
         for name,item in receipt['executables'].items():self.assertEqual(sidecar['executables'][name]['sha256'],item['sha256'])
         wrong=subprocess.run(['bash',str(HELPER.with_name('build-deb.sh')),'0.1.0+test.1','amd64',str(self.release),str(self.root/'wrong-package')],env=dict(self.env,QUAL_INPUT_DIR=str(self.out)),capture_output=True,text=True)
         self.assertNotEqual(wrong.returncode,0)

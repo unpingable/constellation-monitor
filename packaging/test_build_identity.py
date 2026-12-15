@@ -34,15 +34,19 @@ class PackageIdentityTests(unittest.TestCase):
         git = tools / "git"
         git.write_text(f'#!/bin/sh\ntest "$4" = diff && test "$7" = "{COMMIT}^{{commit}}"\n')
         git.chmod(0o755)
+        self.deb = self.root / f"nq-ng_{NQ_VERSION}_amd64.deb"
+        self.deb.write_bytes(b"paired package")
+        self.digest = "sha256:" + hashlib.sha256(self.deb.read_bytes()).hexdigest()
         record = self.root / "BUILD-RECORD.json"
         record.write_text(json.dumps({
             "schema": "nq.package_build_record.v1", "source_commit": COMMIT,
-            "package_version": NQ_VERSION, "package": f"nq-ng_{NQ_VERSION}_amd64.deb",
+            "package_version": NQ_VERSION, "package": self.deb.name,
+            "package_sha256": self.digest,
         }))
         env = patch.dict(os.environ, {"MONITOR_SOURCE_COMMIT": COMMIT,
                                      "PATH": str(tools) + os.pathsep + os.environ["PATH"],
                                      "NQ_REPO": str(self.root), "NQ_BUILD_RECORD": str(record),
-                                     "NQ_DEB_VERSION": NQ_VERSION,
+                                     "NQ_DEB_VERSION": NQ_VERSION, "NQ_DEB": str(self.deb),
                                      "MONITOR_BUILD_IDENTITY": "jammy-001",
                                      "CONSTELLATION_HOST_POSTURE_SOURCE_TREE_DIGEST": "sha256:"+"a"*64,
                                      "CONSTELLATION_HOST_POSTURE_CARGO_LOCK_DIGEST": "sha256:"+"b"*64,
@@ -166,6 +170,10 @@ class PackageIdentityTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         stem = output_dir / "constellation-host-posture_0.1.0+test.1_amd64"
         receipt = json.loads(Path(str(stem) + ".build-identity.json").read_text())
+        self.assertEqual(receipt["nq_package"], {
+            "package_version": NQ_VERSION, "source_commit": COMMIT,
+            "package": self.deb.name, "package_sha256": self.digest,
+        })
         package = Path(str(stem) + ".deb")
         depends = subprocess.check_output(["dpkg-deb", "-f", package, "Depends"], text=True)
         self.assertIn(f"nq-ng (= {NQ_VERSION})", depends.strip().split(", "))
@@ -181,14 +189,24 @@ class PackageIdentityTests(unittest.TestCase):
         expected = hashlib.sha256(package.read_bytes()).hexdigest()
         self.assertEqual(Path(str(package) + ".sha256").read_text().split()[0], expected)
 
+        checker = builder.with_name("check-nq-pair.py")
+        verify = ["python3", checker, "--verify-deb", str(stem) + ".build-identity.json", self.deb]
+        subprocess.run(verify, check=True)
+        self.deb.write_bytes(b"different bytes, same version")
+        result = subprocess.run(verify, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SHA-256 mismatch", result.stderr)
+
     def test_package_refuses_unpaired_nq_or_staged_pulse(self):
-        output = self.root / "refused"
         builder = Path(__file__).with_name("build-deb.sh")
         record = Path(os.environ["NQ_BUILD_RECORD"])
-        for path, original in [(record, COMMIT), (record, NQ_VERSION),
-                               (self.root / "pulse-nq-load-support", LOAD_PROFILE),
-                               (self.root / "pulse-nq-filesystem-support", FS_EVALUATOR)]:
+        mutations = [(record, COMMIT), (record, NQ_VERSION),
+                     (self.deb, "paired package"), (record, self.digest),
+                     (self.root / "pulse-nq-load-support", LOAD_PROFILE),
+                     (self.root / "pulse-nq-filesystem-support", FS_EVALUATOR)]
+        for index, (path, original) in enumerate(mutations):
             with self.subTest(path=path, original=original):
+                output = self.root / f"refused-{index}"
                 content = path.read_text()
                 path.write_text(content.replace(original, "f" * 40))
                 result = subprocess.run(["bash", builder, "0.1.0", "amd64", self.root, output],

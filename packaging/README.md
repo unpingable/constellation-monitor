@@ -48,20 +48,33 @@ intact for its workspace-level protocol fixtures and profile source digest.
 
 ### Pairing with nq-ng
 
-Build nq-ng first. For both `build-jammy-deb.sh` and `build-deb.sh`, export
-`NQ_BUILD_RECORD` pointing to that package's `BUILD-RECORD.json` and
+Build nq-ng first. For qualification and both package builders, export
+`NQ_DEB` pointing to the selected nq-ng file,
+`NQ_BUILD_RECORD` pointing to its trusted `BUILD-RECORD.json`, and
 `NQ_REPO` pointing to a local NQ repository containing the recorded source
 commit and the qualified revision in `check-nq-pair.py`. The package depends
 on exactly the recorded Debian version. If supplied, `NQ_DEB_VERSION` must
 agree with it.
 
-The builder compares the profile and protocol trees, native filesystem
-helper, fixtures, manifests, lockfile and toolchain at those commits. It
+The builder compares the profile and protocol trees, native load and filesystem
+helpers, fixtures, manifests, lockfile and toolchain at those commits. It
 also checks for the qualified host descriptor and semantic ID in the staged
-load helper and the evaluator digest in the filesystem helper. Keep the NQ
-build record with the selected package and verify its checksum at deployment.
-This check assumes trusted build inputs. Re-enroll the diagnostic basis and
-acquire fresh evidence for the selected pair.
+load helper and the evaluator digest in the filesystem helper. Qualification
+and assembly hash the selected file against the NQ record's `package_sha256`.
+The frozen identity, packaged receipt and Jammy build record carry the same
+`nq_package` object with that digest, filename, version and source commit.
+Assembly with qualification inputs refuses a different pair.
+
+Debian dependencies constrain only the version. Before installing from a file,
+verify the exact NQ file against the trusted host-posture receipt and keep it
+unchanged through installation. Stop if the check fails.
+
+```sh
+python3 packaging/check-nq-pair.py --verify-deb "$HOST_POSTURE_RECEIPT" "$NQ_DEB"
+```
+
+These checks assume trusted build inputs and do not verify installed files.
+Re-enroll the diagnostic basis and acquire fresh evidence for the selected pair.
 
 The qualification recipe runs a positive build identity check with all eight
 release declarations supplied. It builds the negative control with those eight
