@@ -231,28 +231,45 @@ fn attempt_settled(dir: &Path, generated: &str, condition: Option<&str>) -> Obse
     };
     let (state, reason, facts) = match state {
         Err(error) => ("UNKNOWN", error, json!({})),
-        Ok(state) => match state.and_then(|state| state.active) {
-            Some(episode) if condition.is_some_and(|id| id != episode.condition_id) => (
+        Ok(state) => match state.as_ref().map(|s| (s.active.as_ref(), s.closed.last())) {
+            Some((Some(episode), _)) if condition.is_some_and(|id| id != episode.condition_id) => (
                 "UNKNOWN",
                 "active episode differs from enrollment".to_owned(),
                 json!({}),
             ),
-            Some(episode) if episode.dispatch_started && episode.settlement.is_none() => (
-                "ABSENT",
-                format!(
-                    "dispatched attempt {} has no exact settlement (phase {}); its outcome is unknown until reconciled",
-                    episode.attempt.as_deref().unwrap_or("not yet recorded"),
-                    episode.phase
-                ),
-                json!({
-                    "episode": episode.episode,
-                    "campaign": episode.campaign,
-                    "issuance": episode.issuance,
-                    "attempt": episode.attempt,
-                    "phase": episode.phase,
-                    "window_until": episode.window_until,
-                }),
-            ),
+            Some((Some(episode), _))
+                if episode.dispatch_started && episode.settlement.is_none() =>
+            {
+                (
+                    "ABSENT",
+                    format!(
+                        "dispatched attempt {} has no exact settlement (phase {}); its outcome is unknown until reconciled",
+                        episode.attempt.as_deref().unwrap_or("not yet recorded"),
+                        episode.phase
+                    ),
+                    json!({
+                        "episode": episode.episode,
+                        "campaign": episode.campaign,
+                        "issuance": episode.issuance,
+                        "attempt": episode.attempt,
+                        "phase": episode.phase,
+                        "window_until": episode.window_until,
+                    }),
+                )
+            }
+            Some((None, Some(episode)))
+                if episode.outcome.as_deref() == Some("archived_indeterminate")
+                    && condition.is_none_or(|id| id == episode.condition_id) =>
+            {
+                (
+                    "PRESENT",
+                    "operator archived the indeterminate attempt without settlement".to_owned(),
+                    json!({"archived_indeterminate": {
+                        "campaign": episode.campaign, "attempt": episode.attempt,
+                        "closed_at_unix_ms": episode.closed_at_unix_ms,
+                    }}),
+                )
+            }
             _ => (
                 "PRESENT",
                 "no dispatched attempt awaits settlement".to_owned(),
@@ -292,7 +309,7 @@ fn write_attempt(
     facts: Value,
 ) -> Result<(), String> {
     // Parser errors may quote private state. Keep diagnostics in --status.
-    let report = json!({
+    let mut report = json!({
         "schema": "constellation.remediation-consumer.attempt-status/v1",
         "site": config.enrollment.site,
         "id": ATTEMPT_SETTLED,
@@ -304,6 +321,12 @@ fn write_attempt(
             "facts": facts,
         },
     });
+    // The site treats PRESENT with pending-attempt facts as contradictory.
+    // Keep the historical disposition separate from the pending facts.
+    if let Some(archived) = facts.get("archived_indeterminate") {
+        report["observation"]["facts"] = json!({});
+        report["observation"]["archived_indeterminate"] = archived.clone();
+    }
     crate::store::replace_atomic(path, report.to_string().as_bytes(), true)
 }
 
@@ -448,7 +471,7 @@ pub fn document(dir: &Path, now_ms: u64, version: &str) -> Value {
         concern(
             ATTEMPT_SETTLED,
             "attempt-settled",
-            "No governed attempt the consumer dispatched is still without an exact settlement.",
+            "No active dispatched attempt awaits settlement. An archived attempt can remain indeterminate.",
             attempt_settled(dir, &generated, None),
         ),
     ];

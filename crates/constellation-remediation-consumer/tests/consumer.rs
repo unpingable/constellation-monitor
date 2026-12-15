@@ -648,7 +648,7 @@ fn direct_settlement_must_match_the_dispatched_episode() {
     assert_eq!(original["phase"], "driving");
     assert_eq!(original["dispatch_started"], true);
     assert!(original["issuance"].is_string() && original["attempt"].is_string());
-    let db = harness.path("campaign/active.sqlite.d");
+    let db = harness.path("campaign/active.sqlite.intervention-receipts");
     assert_eq!(fs::read_to_string(db.join("pc")).unwrap(), "dispatched");
     let recoveries = harness.count("ag recover");
 
@@ -836,7 +836,11 @@ fn indeterminate_dispatch_is_never_retried() {
     assert!(harness.closed_outcomes().is_empty());
 
     // An explicit halt in the original AG campaign ends the wait.
-    fs::write(harness.path("campaign/active.sqlite.d/pc"), "halted").unwrap();
+    fs::write(
+        harness.path("campaign/active.sqlite.intervention-receipts/pc"),
+        "halted",
+    )
+    .unwrap();
     assert_eq!(harness.result(), "halted");
     assert_eq!(harness.closed_outcomes(), ["halted"]);
     assert_eq!(harness.count("ag complete"), 0);
@@ -2084,4 +2088,231 @@ fn publication_does_not_relabel_another_enrollments_attempt() {
     let doc: Value = serde_json::from_slice(&report).unwrap();
     assert_eq!(doc["observation"]["local_state"], "UNKNOWN");
     assert!(doc["observation"]["facts"].get("attempt").is_none());
+}
+
+fn archive(h: &Harness, active: &Value) -> Result<Value, String> {
+    if rustix::process::geteuid().is_root() {
+        let output =
+            std::process::Command::new(env!("CARGO_BIN_EXE_constellation-remediation-consumer"))
+                .arg("--config")
+                .arg(h.path("consumer.toml"))
+                .args([
+                    "--archive-indeterminate",
+                    "--campaign",
+                    active["campaign"].as_str().unwrap(),
+                    "--attempt",
+                    active["attempt"].as_str().unwrap(),
+                    "--reason",
+                    "executor lost during start",
+                    "--observed-unit-state",
+                    "active (running) at console",
+                ])
+                .output()
+                .unwrap();
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        }
+        return Ok(serde_json::from_slice(&output.stdout).unwrap());
+    }
+    constellation_remediation_consumer::pass::archive_indeterminate(
+        &h.config(),
+        active["campaign"].as_str().unwrap(),
+        active["attempt"].as_str().unwrap(),
+        "executor lost during start",
+        "active (running) at console",
+        now_ms(),
+    )
+}
+
+fn archive_fixture() -> (Harness, Value) {
+    let h = Harness::new();
+    h.control("grant_max", "2");
+    h.control("dispatch_outcome", "indeterminate");
+    assert_eq!(h.result(), "indeterminate");
+    let active = h.state()["active"].clone();
+    (h, active)
+}
+
+#[test]
+fn archive_indeterminate_keeps_unknown_and_attestation_without_settlement() {
+    let (h, active) = archive_fixture();
+    let result = archive(&h, &active).unwrap();
+    let archive = std::path::Path::new(result["archive"].as_str().unwrap());
+    assert!(archive.join("active.sqlite").exists());
+    assert!(!h.config().ag.database.exists());
+    let evidence: Value =
+        serde_json::from_slice(&fs::read(archive.join("disposition.json")).unwrap()).unwrap();
+    assert_eq!(evidence["reason"], "executor lost during start");
+    assert_eq!(
+        evidence["observed_unit_state"],
+        "active (running) at console"
+    );
+    assert_eq!(
+        evidence["operator_uid"],
+        rustix::process::geteuid().as_raw()
+    );
+    assert_eq!(evidence["episode"], active);
+    assert_eq!(
+        evidence["inspection"]["executor"]["outcome"],
+        "indeterminate"
+    );
+    assert_eq!(h.closed_outcomes(), ["archived_indeterminate"]);
+    let closed = &h.state()["closed"][0];
+    assert!(closed["settlement"].is_null() && closed["settled_at_unix_ms"].is_null());
+    assert_eq!(closed["attempt"], active["attempt"]);
+    assert_eq!(closed["dispatch_started"], true);
+    assert_eq!(
+        h.events("episode_closed")[0]["detail"]["outcome"],
+        "archived_indeterminate"
+    );
+    assert!(h.events("settled").is_empty());
+    assert_eq!(h.effects(), 1);
+}
+
+#[test]
+fn archive_indeterminate_status_reports_disposition_and_no_success() {
+    let (h, active) = archive_fixture();
+    archive(&h, &active).unwrap();
+    let doc = status(&h);
+    assert_eq!(states(&doc)[5], "PRESENT");
+    assert_eq!(
+        doc["concerns"][5]["observation"]["facts"]["archived_indeterminate"]["attempt"],
+        active["attempt"]
+    );
+    assert!(concerns(&doc)[5].2.contains("indeterminate"));
+    let report = published(&h);
+    assert_eq!(report["local_state"], "PRESENT");
+    assert_eq!(report["facts"], json!({}));
+    assert_eq!(
+        report["archived_indeterminate"]["campaign"],
+        active["campaign"]
+    );
+    assert!(!report.to_string().contains("console"));
+}
+
+#[test]
+fn archive_indeterminate_allows_a_new_outage_only_after_the_window() {
+    let (h, active) = archive_fixture();
+    archive(&h, &active).unwrap();
+    assert_eq!(h.result(), "abstained");
+    assert_eq!(h.effects(), 1);
+    let after = active["window_until"].as_i64().unwrap() + 1;
+    h.write_report(&Report {
+        age: now_s() - after,
+        first_seen: Some(after - 180),
+        window_left: after - now_s() + 180,
+        ..Report::default()
+    });
+    assert_eq!(
+        run_pass(&h.config(), &|| u64::try_from(after).unwrap() * 1000)
+            .unwrap()
+            .result,
+        "indeterminate"
+    );
+    assert_ne!(h.state()["active"]["campaign"], active["campaign"]);
+    assert_eq!(h.effects(), 2);
+    assert_eq!(states(&status(&h))[5], "ABSENT");
+}
+
+#[test]
+fn archive_indeterminate_refuses_settlement_busy_or_another_attempt() {
+    let (h, active) = archive_fixture();
+    let before = h.state();
+    let mut wrong = active.clone();
+    wrong["attempt"] = json!(SUBJECT);
+    let refuse = |a: &Value, reason: &str| {
+        let error = archive(&h, a).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(h.state(), before);
+        assert!(h.config().ag.database.exists());
+        assert!(h.events("episode_closed").is_empty());
+    };
+    refuse(&wrong, "attempt");
+    let lock = fs::File::open(h.path("state/lock")).unwrap();
+    lock.try_lock().unwrap();
+    refuse(&active, "busy");
+    drop(lock);
+    h.control("refuse_inspect-indeterminate", "receipt available");
+    refuse(&active, "receipt available");
+    fs::remove_file(h.path("fake/refuse_inspect-indeterminate")).unwrap();
+    h.control("dispatch_outcome", "success");
+    assert_eq!(h.result(), "completed");
+    assert!(archive(&h, &active).is_err());
+    assert_eq!(h.closed_outcomes(), ["completed"]);
+}
+
+#[test]
+fn archive_indeterminate_cli_requires_root_and_complete_attestation() {
+    let (h, active) = archive_fixture();
+    let output =
+        std::process::Command::new(env!("CARGO_BIN_EXE_constellation-remediation-consumer"))
+            .arg("--config")
+            .arg(h.path("consumer.toml"))
+            .args([
+                "--archive-indeterminate",
+                "--campaign",
+                active["campaign"].as_str().unwrap(),
+                "--attempt",
+                active["attempt"].as_str().unwrap(),
+                "--reason",
+                "lost executor",
+                "--observed-unit-state",
+                "  ",
+            ])
+            .output()
+            .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains(if rustix::process::geteuid().is_root() {
+            "observed unit state"
+        } else {
+            "requires root"
+        }),
+        "{error}"
+    );
+    assert_eq!(h.state()["active"], active);
+}
+
+#[test]
+fn archive_indeterminate_recovers_after_rename_and_preserves_adjacent_files() {
+    let (h, active) = archive_fixture();
+    let before = fs::read(h.path("state/state.json")).unwrap();
+    let unrelated = h.path("campaign/active.sqlite.other");
+    fs::write(&unrelated, b"other campaign").unwrap();
+    let first = archive(&h, &active).unwrap();
+    assert_eq!(fs::read(unrelated).unwrap(), b"other campaign");
+    // Crash after moving the database, before committing state.json.
+    fs::write(h.path("state/state.json"), before).unwrap();
+    let disposition =
+        std::path::Path::new(first["archive"].as_str().unwrap()).join("disposition.json");
+    let original = fs::read(&disposition).unwrap();
+    assert_eq!(states(&status(&h))[5], "ABSENT");
+    assert_eq!(archive(&h, &active).unwrap(), first);
+    assert_eq!(fs::read(disposition).unwrap(), original);
+    assert_eq!(h.closed_outcomes(), ["archived_indeterminate"]);
+    assert_eq!(h.effects(), 1);
+}
+
+#[test]
+fn archive_indeterminate_refuses_changed_machine_and_open_database() {
+    let (h, active) = archive_fixture();
+    let mut config = h.config();
+    config.enrollment.machine_id = "0".repeat(32);
+    assert!(
+        constellation_remediation_consumer::pass::archive_indeterminate(
+            &config,
+            active["campaign"].as_str().unwrap(),
+            active["attempt"].as_str().unwrap(),
+            "executor lost",
+            "unit active",
+            now_ms(),
+        )
+        .is_err()
+    );
+    fs::write(h.path("campaign/active.sqlite-wal"), b"busy").unwrap();
+    assert!(archive(&h, &active).is_err());
+    assert_eq!(h.state()["active"], active);
+    assert!(h.config().ag.database.exists());
+    assert!(!h.path("campaign/archive").exists());
 }

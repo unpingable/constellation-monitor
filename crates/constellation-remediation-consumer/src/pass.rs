@@ -24,7 +24,9 @@ use crate::store::{
     sealed_journal_count, stamp, write_atomic, write_last_pass,
 };
 
+mod archive;
 mod reasoning;
+pub use archive::archive_indeterminate;
 
 pub const PASS_SCHEMA: &str = "constellation.remediation-consumer.pass/v1";
 const EPISODE_DOMAIN: &str = "constellation.remediation.episode/v1";
@@ -1181,13 +1183,17 @@ impl Pass<'_> {
                     json!({"active_state": active_state}),
                 ))?
         };
+        Self::verify_plan(&self.external, plan)
+    }
+
+    fn verify_plan(external: &External<'_>, plan: &Plan) -> Result<Chosen, (&'static str, Value)> {
         let mismatch = |why: &str| ("plan_not_enrolled", json!({"plan": plan.path, "why": why}));
         let document: Value = fs::read(&plan.path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .ok_or_else(|| mismatch("unreadable"))?;
         let text = |pointer: &str| document.pointer(pointer).and_then(Value::as_str);
-        let e = &self.config.enrollment;
+        let e = &external.config.enrollment;
         if text("/schema") != Some(PLAN_SCHEMA) {
             return Err(mismatch("schema"));
         }
@@ -1209,8 +1215,7 @@ impl Pass<'_> {
         if !is_digest(subject) || !is_digest(scope) {
             return Err(mismatch("subject or scope"));
         }
-        let work = self
-            .external
+        let work = external
             .plan_id(&plan.path)
             .map_err(|failure| ("plan_unidentified", failure_detail(&failure)))?;
         if !is_digest(&work) {
@@ -1322,28 +1327,10 @@ impl Pass<'_> {
             ));
         }
         let parent = database.parent().unwrap_or(Path::new("/"));
-        let name = database
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default()
-            .to_owned();
         let target = parent
             .join("archive")
             .join(format!("{}-{}", self.now(), self.store.pass()));
-        let moved: Result<Vec<String>, String> = (|| {
-            fs::create_dir_all(&target).map_err(|error| error.to_string())?;
-            let mut moved = Vec::new();
-            for entry in fs::read_dir(parent).map_err(|error| error.to_string())? {
-                let entry = entry.map_err(|error| error.to_string())?;
-                let file = entry.file_name().to_string_lossy().into_owned();
-                if file.starts_with(&name) {
-                    fs::rename(entry.path(), target.join(&file))
-                        .map_err(|error| error.to_string())?;
-                    moved.push(file);
-                }
-            }
-            Ok(moved)
-        })();
+        let moved = archive::move_campaign(&database, &target);
         let detail = json!({
             "program_counter": pc,
             "campaign": find_string(&snapshot, "campaign"),

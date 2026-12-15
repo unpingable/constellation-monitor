@@ -269,6 +269,21 @@ impl External<'_> {
         self.step("status", Vec::new())
     }
 
+    /// Read AG, Docket and retained systemd evidence without attempting recovery.
+    pub fn inspect_indeterminate(&self, database: &Path, plan: &Path) -> Result<Value, Failure> {
+        self.ag(vec![
+            "inspect-indeterminate".into(),
+            "--docket".into(),
+            path(&self.config.docket.program),
+            "--docket-state".into(),
+            path(&self.config.docket.state_dir),
+            "--database".into(),
+            path(database),
+            "--executor-plan".into(),
+            path(plan),
+        ])
+    }
+
     /// `ag-loopctl record-proposal --database DB --input I --observation-resolver R --expected-observation-resolver-id ID`
     pub fn ag_record_proposal(&self, input: &Path) -> Result<Value, Failure> {
         let a = &self.config.ag;

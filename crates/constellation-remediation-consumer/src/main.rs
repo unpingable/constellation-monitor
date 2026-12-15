@@ -12,10 +12,11 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use constellation_remediation_consumer::Config;
-use constellation_remediation_consumer::pass::{Decider, run_pass_with};
+use constellation_remediation_consumer::pass::{Decider, archive_indeterminate, run_pass_with};
 
 const USAGE: &str = "usage: constellation-remediation-consumer --config PATH \
-[--decider deterministic|model] [--check-config | --status]\n       constellation-remediation-consumer --build-info | --version | -V";
+[--decider deterministic|model] [--check-config | --status]\n       constellation-remediation-consumer --config PATH --archive-indeterminate \
+--campaign ID --attempt ID --reason TEXT --observed-unit-state TEXT\n       constellation-remediation-consumer --build-info | --version | -V";
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -36,11 +37,22 @@ fn main() {
             std::process::exit(2);
         }
     }
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--archive-indeterminate") {
+        match archive_command(&args) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("constellation-remediation-consumer: {error}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     let mut config = None;
     let mut check_only = false;
     let mut status = false;
     let mut decider = Decider::Deterministic;
-    let mut arguments = std::env::args().skip(1);
+    let mut arguments = args.into_iter();
     while let Some(flag) = arguments.next() {
         match flag.as_str() {
             "--config" => config = arguments.next().map(PathBuf::from),
@@ -124,4 +136,36 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+fn archive_command(args: &[String]) -> Result<serde_json::Value, String> {
+    if !rustix::process::geteuid().is_root() {
+        return Err("archiving an indeterminate attempt requires root".into());
+    }
+    let mut options = std::collections::BTreeMap::new();
+    let mut args = args.iter().map(String::as_str);
+    while let Some(flag) = args.next() {
+        let value = match flag {
+            "--archive-indeterminate" => "",
+            "--config" | "--campaign" | "--attempt" | "--reason" | "--observed-unit-state" => {
+                args.next().ok_or(USAGE)?
+            }
+            _ => return Err(USAGE.into()),
+        };
+        if options.insert(flag, value).is_some() {
+            return Err(USAGE.into());
+        }
+    }
+    if options.len() != 6 {
+        return Err(USAGE.into());
+    }
+    let config = Config::load(std::path::Path::new(options["--config"]))?;
+    archive_indeterminate(
+        &config,
+        options["--campaign"],
+        options["--attempt"],
+        options["--reason"],
+        options["--observed-unit-state"],
+        now_ms(),
+    )
 }

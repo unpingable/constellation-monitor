@@ -143,6 +143,7 @@ name = "constellation-remediation-consumer"
 version = "0.1.0"
 dependencies = [
  "constellation-remediation-resolver",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

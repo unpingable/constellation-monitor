@@ -27,13 +27,14 @@ accuracy. The consumer still enforces its configured window margin.
 `project.ops.status/v1` for the estate collector. It reads the state
 directory without creating it, taking the pass lock, or running a pass.
 The six required concerns report pass freshness and success, journal
-headroom and critical usage, input health, and whether a dispatched attempt
-still lacks an exact settlement. Pass observations expire after 120 seconds.
-Input health describes the report selection in the last pass and is not
-applicable when that pass did not read the report. `attempt-settled` is
-absent from dispatch until the consumer holds Docket's settlement, so an
-indeterminate attempt stays visible after its pass is judged; it is unknown
-when `state.json` is unreadable or lost. Only an existing, empty directory
+headroom and critical usage, input health, and whether an active dispatched
+attempt still lacks an exact settlement. Pass observations expire after
+120 seconds. Input health describes the report selection in the last pass
+and is not applicable when that pass did not read the report. `attempt-settled` is
+ABSENT while the consumer awaits Docket's settlement, including after an
+indeterminate pass. An explicit operator archive can end the wait with the
+outcome still unknown (see below). The concern is UNKNOWN when
+`state.json` is unreadable or lost. Only an existing, empty directory
 can show no pending attempt without a state file. The first pass initializes
 state under the lock even for idle work. Earlier stores with pass history
 but no state file remain unknown. Preserve their journal and reconcile
@@ -277,6 +278,61 @@ closes `postcondition_not_proven` at window end and the held page goes out).
 It does not assert durable recovery: the evaluator resolves the condition only
 after 120 s of continuous clear, and a relapse before that sends the held
 page at window expiry.
+
+## Archive an indeterminate systemd Start
+
+Use this only when the enrolled unit's previous Start cannot be settled.
+Let normal recovery run first. A retained success or failure can still
+settle through Docket. A lost executor can instead leave a terminal
+**indeterminate** record after recovery. Observing the unit today cannot
+establish whether that Start took effect.
+
+1. As root, read `constellation-remediation-consumer --config
+   /etc/constellation-remediation/consumer.toml --status`. Find the
+   `remediation.consumer.attempt-settled` concern. Require ABSENT with
+   `phase=reconciliation_required` and copy the complete `campaign` and
+   `attempt` digests from its facts.
+2. Pause the consumer timer if running. Let any current pass finish. Keep
+   other AG and Docket operators off this campaign during the move. Check
+   the enrolled unit with `systemctl status UNIT` and `systemctl list-jobs`.
+   Wait for pending work to finish. Record the observed state, time and
+   source. Decide whether to allow a later outage to receive a fresh Start.
+3. As root, substitute the two digests and your own observations below.
+   Reason and observed state are required, each up to 4096 bytes. Keep
+   secrets out of command arguments.
+
+```sh
+constellation-remediation-consumer --config /etc/constellation-remediation/consumer.toml \
+  --archive-indeterminate --campaign "$campaign" --attempt "$attempt" \
+  --reason 'Executor lost during StartUnit. Recovery still reports unknown.' \
+  --observed-unit-state 'At 14:10 UTC systemctl showed active (running), no pending job.'
+```
+
+The command takes the pass lock and calls AG's `inspect-indeterminate`
+against the exact enrolled plan. AG checks replay, pinned Docket inspection
+and the executor store under its execution lock. It refuses if recovery is
+busy, evidence is missing or inconsistent, the attempt is already settled
+or a receipt could settle it. If refused, inspect the diagnostic and allow ordinary
+recovery. Do not move the live database by hand for this case.
+
+On success the command prints `archived_indeterminate` and the archive
+path. Keep the database and private `disposition.json` together under
+`<database dir>/archive/<campaign>/`, along with the original Docket and
+executor stores in their existing locations. The disposition records the
+operator UID, time, reason, attestation, episode and AG inspection. The
+campaign stays at `reconciliation_required`. No settlement, non-occurrence,
+retry or completion is recorded. If interrupted before consumer closure,
+repeat the identical command to finish the move and closure against the
+retained evidence.
+
+Check `--status` again. The concern now reads PRESENT with
+`facts.archived_indeterminate` naming the attempt. This means no active
+attempt awaits settlement. Its historical outcome remains unknown. The
+public snapshot carries the same detail at
+`observation.archived_indeterminate` separately from pending facts. Resume
+the timer if previously running. The original episode and its window stay
+fenced. A distinct outage after the window needs a new campaign and all
+normal checks, including available grant uses.
 
 ## Runtime premises (declared)
 

@@ -15,6 +15,7 @@ name = "constellation-remediation-consumer"
 path = "src/main.rs"
 
 [dependencies]
+rustix = { version = "1.1", features = ["process"] }
 constellation-remediation-resolver = { path = "../constellation-remediation-resolver" }
 serde.workspace = true
 serde_json.workspace = true

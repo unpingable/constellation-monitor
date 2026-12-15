@@ -1,7 +1,7 @@
 #!/bin/bash
 # Fake `ag-loopctl` for consumer tests: a small program-counter machine over
-# "$DB.d/", answering with snapshots shaped like AG's OccurrenceSnapshotV1
-# ({"state":{"<program_counter>":{...}}}). Docket custody is "$DB.d/docket";
+# "$DB.intervention-receipts/", answering with snapshots shaped like AG's OccurrenceSnapshotV1
+# ({"state":{"<program_counter>":{...}}}). Docket custody is "$DB.intervention-receipts/docket";
 # every real effect is one line in "$FAKE_DIR/effects.log". Controls in
 # $FAKE_DIR: refuse_<command> (exit 1), crash_before_init, crash_after_authorize
 # and crash_in_dispatch (SIGKILL the caller once), dispatch_outcome
@@ -29,7 +29,7 @@ case "$cmd" in
     [ -n "$plan" ] || { echo "the catalog pins exact plans; the exact executor plan is required" >&2; exit 1; }
     echo "$cmd $plan" >> "$dir/plans.log";;
 esac
-st="$db.d"
+st="$db.intervention-receipts"
 D0="sha256:0000000000000000000000000000000000000000000000000000000000000000"
 ISS="sha256:1111111111111111111111111111111111111111111111111111111111111111"
 ATT="sha256:2222222222222222222222222222222222222222222222222222222222222222"
@@ -78,6 +78,10 @@ case "$cmd" in
     put campaign "$(field campaign "$genesis")"; put occurrence "$(field occurrence "$genesis")"
     put pc observation_required; snapshot;;
   status) [ -e "$db" ] || { echo "no campaign store" >&2; exit 1; }; snapshot;;
+  inspect-indeterminate)
+    refuse
+    expect reconciliation_required
+    printf '{"current":%s,"executor":{"outcome":"indeterminate","attempt":"%s","receipt":"%s"}}\n' "$(snapshot)" "$ATT" "$D0";;
   record-proposal) expect observation_required; refuse; put pc proposal_recorded; snapshot;;
   require-standing) expect proposal_recorded; refuse; put pc standing_required; snapshot;;
   decide) expect standing_required; refuse; put pc admissible_pending_authorization; snapshot;;
