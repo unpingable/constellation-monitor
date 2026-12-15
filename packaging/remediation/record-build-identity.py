@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the staged Remediation cohort and record its exact executable bytes."""
+"""Check Remediation declarations and hash staged bytes without rebuilding."""
 
 import hashlib
 import json

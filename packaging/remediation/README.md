@@ -106,6 +106,9 @@ The receipt contains the metadata and exact staged SHA-256 hashes, embedded at
 `/usr/share/doc/constellation-remediation/build-identity.json` and copied beside
 the `.deb` as `.build-identity.json`. Compare both binaries' probes and hashes
 with that receipt and the package checksum when inspecting installed bytes.
+The receipt binds the executables' declarations to their staged bytes.
+Assembly performs no independent rebuild and cannot establish that those
+bytes came from the declared source.
 This AG-independent reporting format grants no authority and changes no
 remediation or observation semantics.
 
