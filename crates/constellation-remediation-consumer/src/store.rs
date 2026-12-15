@@ -323,6 +323,20 @@ impl Store {
             error,
             lock: lock.try_clone().ok(),
         };
+        // Record an empty initial state once, even for an idle first pass.
+        // Never synthesize it over prior history if state.json was lost.
+        if !dir
+            .join("state.json")
+            .try_exists()
+            .map_err(|e| refused(format!("stat state.json: {e}")))?
+            && fs::read_dir(dir)
+                .map_err(|e| refused(format!("read state dir: {e}")))?
+                .all(|entry| entry.is_ok_and(|e| e.file_name() == "lock"))
+        {
+            let bytes =
+                serde_json::to_vec(&State::default()).map_err(|e| refused(e.to_string()))?;
+            write_atomic(&dir.join("state.json"), &bytes).map_err(refused)?;
+        }
         let journal = OpenOptions::new()
             .create(true)
             .append(true)

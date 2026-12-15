@@ -198,8 +198,24 @@ fn inputs_ok(last: &Result<LastPass, String>, generated: &str) -> Observed {
 /// pass, so `pass-succeeding` cannot carry this; operators need it separately.
 fn attempt_settled(dir: &Path, generated: &str) -> Observed {
     let path = dir.join("state.json");
-    let state = if path.exists() {
-        std::fs::read(&path)
+    let state = match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Only a never-initialized directory can lack a state file.
+            // Even a damaged last pass or a lone journal is evidence of use.
+            match std::fs::read_dir(dir) {
+                Err(error) => Err(format!("read state directory: {error}")),
+                Ok(mut entries) => {
+                    if entries.next().is_none() {
+                        Ok(None)
+                    } else {
+                        Err("state.json missing from initialized store".to_owned())
+                    }
+                }
+            }
+        }
+        Err(error) => Err(format!("stat state.json: {error}")),
+        Ok(info) if !info.is_file() => Err("state.json is not a regular file".to_owned()),
+        Ok(_) => std::fs::read(&path)
             .map_err(|error| format!("read state.json: {error}"))
             .and_then(|bytes| {
                 serde_json::from_slice::<State>(&bytes)
@@ -211,9 +227,7 @@ fn attempt_settled(dir: &Path, generated: &str) -> Observed {
                 } else {
                     Err(format!("state.json schema is not {STATE_SCHEMA}"))
                 }
-            })
-    } else {
-        Ok(None)
+            }),
     };
     let (state, reason, facts) = match state {
         Err(error) => ("UNKNOWN", error, json!({})),

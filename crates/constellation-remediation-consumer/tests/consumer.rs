@@ -1078,6 +1078,7 @@ fn idle_pass_journals_nothing_and_rewrites_last_pass() {
     assert_eq!(harness.result(), "abstained");
     assert!(harness.journal().is_empty(), "{:#?}", harness.journal());
     assert!(harness.calls().is_empty(), "{:?}", harness.calls());
+    let initialized = fs::metadata(harness.path("state/state.json")).unwrap();
     let first = last_pass(&harness);
     assert_eq!(
         first["schema"],
@@ -1110,8 +1111,14 @@ fn idle_pass_journals_nothing_and_rewrites_last_pass() {
         second["idle_unsummarized"]["first_at"],
         first["idle_unsummarized"]["first_at"]
     );
-    // state.json is neither created nor changed by idle passes.
-    assert!(!harness.path("state/state.json").exists());
+    // A pristine store is initialized once even when first used for idle work.
+    assert!(harness.state()["active"].is_null());
+    assert_eq!(
+        initialized.ino(),
+        fs::metadata(harness.path("state/state.json"))
+            .unwrap()
+            .ino()
+    );
 }
 
 #[test]
@@ -1372,7 +1379,7 @@ fn status_without_any_pass_reports_the_pass_concerns_absent() {
     assert_eq!(
         states(&document),
         [
-            "ABSENT", "ABSENT", "PRESENT", "PRESENT", "ABSENT", "PRESENT"
+            "ABSENT", "ABSENT", "PRESENT", "PRESENT", "ABSENT", "UNKNOWN"
         ]
     );
     assert!(found[0].2.contains("last-pass.json"), "{}", found[0].2);
@@ -1381,10 +1388,60 @@ fn status_without_any_pass_reports_the_pass_concerns_absent() {
 
     fs::create_dir(harness.path("state")).unwrap();
     fs::set_permissions(harness.path("state"), fs::Permissions::from_mode(0o700)).unwrap();
+    // A pristine enrollment directory has no sign of a previous pass.
+    assert_eq!(states(&status(&harness))[5], "PRESENT");
     fs::write(harness.path("state/last-pass.json"), b"{\"schema\":").unwrap();
     let document = status(&harness);
     assert_eq!(&states(&document)[..2], ["ABSENT", "ABSENT"]);
+    assert_eq!(states(&document)[5], "UNKNOWN");
     assert!(concerns(&document)[1].2.contains("last-pass.json"));
+}
+
+#[test]
+fn status_missing_state_after_dispatch_is_unknown_even_without_last_pass() {
+    let harness = Harness::new();
+    harness.control("dispatch_outcome", "indeterminate");
+    assert_eq!(harness.result(), "indeterminate");
+    fs::remove_file(harness.path("state/state.json")).unwrap();
+    let found = states(&status(&harness));
+    assert_eq!(found[1], "PRESENT");
+    assert_eq!(found[5], "UNKNOWN");
+    fs::remove_file(harness.path("state/last-pass.json")).unwrap();
+    assert_eq!(states(&status(&harness))[5], "UNKNOWN");
+    assert!(!harness.path("state/state.json").exists());
+}
+
+#[test]
+fn status_state_metadata_error_is_unknown() {
+    let harness = Harness::new();
+    fs::create_dir(harness.path("state")).unwrap();
+    // A symlink loop makes stat fail even for a privileged test runner.
+    std::os::unix::fs::symlink("state.json", harness.path("state/state.json")).unwrap();
+    assert_eq!(states(&status(&harness))[5], "UNKNOWN");
+}
+
+#[test]
+fn status_settled_failure_does_not_clear_a_subsequent_dispatch() {
+    let harness = Harness::new();
+    harness.control("grant_max", "2");
+    harness.control("dispatch_outcome", "failure");
+    assert_eq!(harness.result(), "settled_failure");
+    assert_eq!(states(&status(&harness))[5], "PRESENT");
+    let mut state = harness.state();
+    state["last_window_until"] = json!(0);
+    fs::write(
+        harness.path("state/state.json"),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+    harness.write_report(&Report {
+        first_seen: Some(now_s() - 3),
+        ..Report::default()
+    });
+    harness.control("dispatch_outcome", "indeterminate");
+    assert_eq!(harness.result(), "indeterminate");
+    assert_eq!(states(&status(&harness))[5], "ABSENT");
+    assert_eq!(harness.effects(), 2);
 }
 
 #[test]

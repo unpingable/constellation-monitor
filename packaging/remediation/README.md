@@ -33,8 +33,11 @@ Input health describes the report selection in the last pass and is not
 applicable when that pass did not read the report. `attempt-settled` is
 absent from dispatch until the consumer holds Docket's settlement, so an
 indeterminate attempt stays visible after its pass is judged; it is unknown
-when `state.json` is unreadable. It is collected only where the estate
-supervises the consumer.
+when `state.json` is unreadable or lost. Only an existing, empty directory
+can show no pending attempt without a state file. The first pass initializes
+state under the lock even for idle work. Earlier stores with pass history
+but no state file remain unknown. Preserve their journal and reconcile
+custody before interpreting the absence of an active episode.
 `--check-config` reports the journal byte and generation bounds and the
 sealed segment count without creating or locking state.
 
