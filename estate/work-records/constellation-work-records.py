@@ -4,7 +4,7 @@
 import argparse
 from email.utils import parsedate_to_datetime
 from hashlib import sha256
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -397,9 +397,11 @@ def acquire(spec, directory, now, replay):
         if name in {"capacity-json", "lease-jsonl"} and answer["at"]:
             # An old successful sample cannot be renewed by reading the file again.
             age = max(age, (now - clock(answer["at"])).total_seconds())
-        expired = age > spec.get("source_max_age_seconds", 300)
+        max_age = spec.get("source_max_age_seconds", 300)
+        expired = age > max_age
         return {
             "source": label, "read_at": iso(now), "captured_at": iso(captured), "source_age_seconds": age,
+            "source_expires_at": iso(now + timedelta(seconds=max_age - age)),
             "quality": "STALE" if expired else "CURRENT",
             **(observation(UNKNOWN, clock(answer["at"]) if answer["at"] else None,
                            last_state=answer["state"]) if expired else answer),
@@ -524,6 +526,10 @@ def check(manifest, configuration, directory, now, replay, *, acquire_sources=Tr
                 raise ValueError(f"invalid source declaration for {name}")
             if name not in SOURCE_NAMES | {"storage", "slot", "cold_moves", "retention"}:
                 raise ValueError(f"unknown work record name {name}")
+            if (name == "board" and source["format"] == "ready-tsv"
+                    and {"completion", "handback"}.intersection(spec["sources"])
+                    and source.get("source_max_age_seconds", 300) < spec.get("board_grace_seconds", 900)):
+                raise ValueError("READY source lifetime must cover board_grace_seconds")
             if source["format"] in {"mapped-json", "record-json"} and source["options"]["axis"] != name:
                 raise ValueError(f"source axis does not match {name}")
         if not acquire_sources:
@@ -533,10 +539,13 @@ def check(manifest, configuration, directory, now, replay, *, acquire_sources=Tr
         findings = outcome["findings"]
         observed = any(item["quality"] == "CURRENT" and item["state"] != UNKNOWN
                        for item in outcome["records"].values())
-        local = "FINDING" if findings else ("OBSERVED" if observed else UNKNOWN)
+        expiries = [clock(item["source_expires_at"]) for item in outcome["records"].values()
+                    if item.get("source_expires_at")]
+        remaining = max(0, min([validity, *(int((expiry - now).total_seconds()) for expiry in expiries)]))
+        local = "FINDING" if findings else ("OBSERVED" if observed and remaining else UNKNOWN)
         rows.append({**declaration, "observation": {
             "observation_present": True, "local_state": local, "domain_state": outcome["lifecycle"],
-            "observed_at": iso(now), "valid_for_seconds": validity,
+            "observed_at": iso(now), "valid_for_seconds": remaining,
             "reason": ", ".join(dict.fromkeys(item["kind"] for item in findings)) or "selected work record observations",
             "facts": outcome,
         }})
@@ -561,9 +570,12 @@ FINDING_INPUTS = {
 def prometheus(document, now):
     for item in document["concerns"]:
         labels = f'project="{document["project"]}",concern="{item["id"]}"'
-        output = item["observation"]["facts"]
+        observation = item["observation"]
+        output = observation["facts"]
         issues = {row["kind"] for row in output["findings"]}
         yield f"constellation_work_records_timestamp_seconds{{{labels}}} {int(now.timestamp())}"
+        fresh_until = clock(observation["observed_at"]) + timedelta(seconds=observation["valid_for_seconds"])
+        yield f"constellation_work_records_fresh_until_seconds{{{labels}}} {int(fresh_until.timestamp())}"
         for finding in FINDINGS:
             # A stale input cannot establish recovery of another condition.
             inputs = FINDING_INPUTS.get(finding, ())
@@ -594,6 +606,7 @@ def rules(document, configuration):
         concern = item["id"]
         select = f'site="{site}",job="{job}",instance="{instance}",project="{project}",concern="{concern}"'
         timestamp = f"constellation_work_records_timestamp_seconds{{{select}}}"
+        fresh_until = f"constellation_work_records_fresh_until_seconds{{{select}}}"
         for finding in FINDINGS:
             inputs = FINDING_INPUTS.get(finding, ())
             if inputs and not any(key in configuration["concerns"][concern]["sources"] for key in inputs):
@@ -601,7 +614,7 @@ def rules(document, configuration):
             name = finding.lower()
             state = f'constellation_work_record_state{{{select},finding="{name}"}}'
             elapsed = f"time() - {timestamp}"
-            timely = f"(({elapsed} >= 0) and ({elapsed} < {age}))"
+            timely = f"(({elapsed} >= 0) and ({elapsed} < {age}) and (time() < {fresh_until}))"
             fallback = 1 if finding == "OBSERVATION_STALE" else 3
             # Drop scrape labels before applying stable rule labels. The fallback also
             # covers a producer or exporter that has never emitted a sample.
