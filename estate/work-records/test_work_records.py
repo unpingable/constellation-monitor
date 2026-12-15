@@ -1,13 +1,28 @@
+from contextlib import contextmanager
 from datetime import timedelta
+from hashlib import sha256
 import importlib.util
 import json
+import os
 from pathlib import Path
+import shutil
+import socket
+import subprocess
+import time
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+import pytest
 
 
 module = importlib.util.spec_from_file_location('work_records', Path(__file__).with_name('constellation-work-records.py'))
 monitor = importlib.util.module_from_spec(module)
 module.loader.exec_module(monitor)
 NOW = monitor.clock('2026-12-14T10:45:00Z')
+CURRENTNESS_VECTOR_SOURCE = '/data/git/.lanes/constellation-audit-20261214/contracts/currentness-vectors.json'
+CURRENTNESS_VECTOR_SHA256 = 'dd9fc61176b1abd36edd86981632fb7a95457d47a40d20f49b959bd156fb2c16'
+CURRENTNESS_VECTOR_BYTES = Path(__file__).with_name('currentness-vectors.json').read_bytes()
+CURRENTNESS_VECTORS = json.loads(CURRENTNESS_VECTOR_BYTES)
 
 
 def test_offset_and_nanosecond_clock_parse_with_jammy_datetime():
@@ -91,11 +106,132 @@ def test_receipt_without_observation_and_single_storage_sample():
     assert result['days_to_full'] is None
 
 
-def test_rule_group_has_explicit_interval_and_future_samples_cannot_clear():
+def test_ready_source_clock_controls_staleness_and_recovery(tmp_path):
+    board = tmp_path / 'ready.tsv'
+    board.write_text('work\tRUNNING\ta\tb\tc\td\te\n')
+    old = NOW - timedelta(hours=22)
+    os.utime(board, (old.timestamp(), old.timestamp()))
+    source = {'format': 'ready-tsv', 'path': board.name, 'source_max_age_seconds': 600,
+              'options': {'row': 'work'}}
+
+    record = monitor.acquire(source, tmp_path, NOW, True)
+    assert record['quality'] == 'STALE'
+    assert record['source_age_seconds'] == 79200
+    assert record['state'] == 'UNKNOWN'
+    assert record['last_state'] == 'RUNNING'
+    assert record['at'] == monitor.iso(old)
+    assert 'OBSERVATION_STALE' in kinds(monitor.evaluate({}, {'board': record}, NOW))
+
+    assert monitor.acquire(source, tmp_path, NOW, True)['quality'] == 'STALE'
+    board.write_text('work\tCOMPLETED\ta\tb\tc\td\te\n')
+    os.utime(board, (NOW.timestamp(), NOW.timestamp()))
+    recovered = monitor.acquire(source, tmp_path, NOW, True)
+    assert recovered['quality'] == 'CURRENT'
+    assert recovered['state'] == 'COMPLETED'
+    assert not kinds(monitor.evaluate({}, {'board': recovered}, NOW))
+
+
+def engine_request(url, data=None):
+    request = Request(url, data=data, method='POST' if data is not None else 'GET')
+    with urlopen(request, timeout=2) as response:
+        return response.status, response.read()
+
+
+@contextmanager
+def promql_engine(tmp_path):
+    binary = os.environ.get('VICTORIA_METRICS') or shutil.which('victoria-metrics')
+    if not binary:
+        pytest.skip('set VICTORIA_METRICS to a VictoriaMetrics binary for real PromQL evaluation')
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        port = listener.getsockname()[1]
+    log = (tmp_path / 'victoria-metrics.log').open('wb')
+    process = subprocess.Popen([
+        binary, f'-httpListenAddr=127.0.0.1:{port}',
+        f'-storageDataPath={tmp_path / "storage"}', '-memory.allowedPercent=2',
+        '-search.latencyOffset=0s',
+    ], stdout=log, stderr=subprocess.STDOUT, env={**os.environ, 'GOMAXPROCS': '2'})
+    url = f'http://127.0.0.1:{port}'
+    try:
+        for _ in range(200):
+            if process.poll() is not None:
+                break
+            try:
+                if engine_request(url + '/-/healthy')[0] == 200:
+                    break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            raise AssertionError('VictoriaMetrics did not become healthy')
+        if process.poll() is not None:
+            raise AssertionError('VictoriaMetrics exited before becoming healthy')
+        yield url
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+        log.close()
+
+
+def engine_samples(site, consumer, observation_stale, at):
+    labels = f'job="node",instance="shared:9100",project="demo",concern="test",site="{site}"'
+    stamp = int(at.timestamp() * 1000)
+    return '\n'.join([
+        f'constellation_work_records_timestamp_seconds{{{labels}}} {stamp / 1000} {stamp}',
+        f'constellation_work_record_state{{{labels},finding="consumer_refused"}} {consumer} {stamp}',
+        f'constellation_work_record_state{{{labels},finding="observation_stale"}} {observation_stale} {stamp}',
+    ])
+
+
+def test_rule_group_evaluates_future_stale_and_two_site_samples(tmp_path):
+    assert sha256(CURRENTNESS_VECTOR_BYTES).hexdigest() == CURRENTNESS_VECTOR_SHA256
+    fresh = NOW - timedelta(seconds=30)
+    samples = [
+        engine_samples('future', 0, 0, NOW + timedelta(hours=1)),
+        engine_samples('stale', 0, 0, NOW - timedelta(hours=1)),
+    ]
+    expected = {
+        'future': {'consumer_refused': True, 'observation_stale': True},
+        'stale': {'consumer_refused': True, 'observation_stale': True},
+    }
+    for number, vector in enumerate(CURRENTNESS_VECTORS['sites']['vector']):
+        for key in ('A', 'B'):
+            site = f'vector-{number}-{key.lower()}'
+            source = vector[key]
+            state = {'clear': 0, 'unknown': 3, 'failing': 1}[source['state']]
+            stale = 0 if source['fresh'] else 1
+            at = fresh if source['fresh'] else NOW - timedelta(hours=1)
+            samples.append(engine_samples(site, state, stale, at))
+            result = vector['expect'][key]
+            expected[site] = {
+                'consumer_refused': result != 'clear',
+                'observation_stale': result == 'stale',
+            }
+    corpus = '\n'.join(samples) + '\n'
     report = {'project': 'demo', 'concerns': [{'id': 'test'}]}
-    settings = {'metrics': {'site': 'example', 'job': 'node', 'instance': 'example:9100',
-                            'runbook': 'https://example.invalid/work#records'},
-                'concerns': {'test': {'sources': {'consumption': {}}}}}
-    group, = monitor.rules(report, settings)['groups']
-    assert group['interval'] == '30s'
-    assert all(' >= 0)' in rule['expr'] for rule in group['rules'])
+    with promql_engine(tmp_path) as url:
+        status, _ = engine_request(url + '/api/v1/import/prometheus', corpus.encode())
+        assert status == 204
+        status, _ = engine_request(url + '/internal/force_flush', b'')
+        assert status == 200
+        for site, findings in expected.items():
+            settings = {'metrics': {'site': site, 'job': 'node', 'instance': 'shared:9100',
+                                    'runbook': 'https://example.invalid/work#records'},
+                        'concerns': {'test': {'sources': {'consumption': {}}}}}
+            group, = monitor.rules(report, settings)['groups']
+            assert group['interval'] == '30s'
+            rules = {rule['annotations']['summary'].split(' ', 1)[1].replace(' ', '_'): rule
+                     for rule in group['rules']}
+            for finding, wanted in findings.items():
+                query = urlencode({'query': rules[finding]['expr'], 'time': monitor.iso(NOW)})
+                status, body = engine_request(url + '/api/v1/query?' + query)
+                answer = json.loads(body)
+                assert status == 200 and answer['status'] == 'success', answer
+                result = answer['data']['result']
+                assert len(result) <= 1, answer
+                assert bool(result) == wanted, (site, finding, answer)
+                if result:
+                    assert float(result[0]['value'][1]) != 0, (site, finding, answer)

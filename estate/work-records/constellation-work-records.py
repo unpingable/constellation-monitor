@@ -388,7 +388,8 @@ def acquire(spec, directory, now, replay):
     try:
         text, stamp = read(directory / spec["path"])
         captured = clock(transport) if transport else now
-        age = (now - captured).total_seconds()
+        source_clock = stamp if name == "ready-tsv" else captured
+        age = (now - source_clock).total_seconds()
         if age < 0:
             return {"source": label, "quality": "FUTURE", "read_at": iso(now), **observation(UNKNOWN, None)}
         options = spec.get("options", {})
@@ -400,7 +401,8 @@ def acquire(spec, directory, now, replay):
         return {
             "source": label, "read_at": iso(now), "captured_at": iso(captured), "source_age_seconds": age,
             "quality": "STALE" if expired else "CURRENT",
-            **(observation(UNKNOWN, answer["at"], last_state=answer["state"]) if expired else answer),
+            **(observation(UNKNOWN, clock(answer["at"]) if answer["at"] else None,
+                           last_state=answer["state"]) if expired else answer),
         }
     except FileNotFoundError:
         if name == "file-mtime" and spec.get("options", {}).get("state") == "PRESENT" and not replay:
@@ -590,7 +592,7 @@ def rules(document, configuration):
     entries = []
     for item in document["concerns"]:
         concern = item["id"]
-        select = f'job="{job}",instance="{instance}",project="{project}",concern="{concern}"'
+        select = f'site="{site}",job="{job}",instance="{instance}",project="{project}",concern="{concern}"'
         timestamp = f"constellation_work_records_timestamp_seconds{{{select}}}"
         for finding in FINDINGS:
             inputs = FINDING_INPUTS.get(finding, ())
@@ -603,7 +605,7 @@ def rules(document, configuration):
             fallback = 1 if finding == "OBSERVATION_STALE" else 3
             # Drop scrape labels before applying stable rule labels. The fallback also
             # covers a producer or exporter that has never emitted a sample.
-            expression = f"(max({state} and on(job,instance,project,concern) {timely}) or vector({fallback})) != 0"
+            expression = f"(max({state} and on(site,job,instance,project,concern) {timely}) or vector({fallback})) != 0"
             identity = json.dumps([project, concern, name], separators=(",", ":"))
             rule_id = "work_" + sha256(identity.encode()).hexdigest()[:16]
             if len(rule_id) + len(site) + 1 > 48:
