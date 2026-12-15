@@ -1366,11 +1366,14 @@ fn status_without_any_pass_reports_the_pass_concerns_absent() {
             "remediation.journal.generations-headroom",
             "remediation.journal.generations-critical",
             "remediation.consumer.inputs-ok",
+            "remediation.consumer.attempt-settled",
         ]
     );
     assert_eq!(
         states(&document),
-        ["ABSENT", "ABSENT", "PRESENT", "PRESENT", "ABSENT"]
+        [
+            "ABSENT", "ABSENT", "PRESENT", "PRESENT", "ABSENT", "PRESENT"
+        ]
     );
     assert!(found[0].2.contains("last-pass.json"), "{}", found[0].2);
     // Nothing is created.
@@ -1400,7 +1403,7 @@ fn status_after_an_idle_pass_is_present_and_changes_nothing() {
     lock.try_lock().unwrap();
     let document = status(&harness);
     drop(lock);
-    assert_eq!(states(&document), ["PRESENT"; 5]);
+    assert_eq!(states(&document), ["PRESENT"; 6]);
     let record = last_pass(&harness);
     let extension = &document["extensions"]["constellation.remediation-consumer"];
     assert_eq!(extension["idle_since"], record["idle_since"]);
@@ -1413,6 +1416,31 @@ fn status_after_an_idle_pass_is_present_and_changes_nothing() {
     assert_eq!(succeeding["valid_for_seconds"], 120);
     assert_eq!(succeeding["facts"]["idle"], true);
     assert_eq!(snapshot(&state_dir), before);
+}
+
+#[test]
+fn status_reports_a_dispatched_attempt_until_its_settlement_is_consumed() {
+    let harness = Harness::new();
+    harness.control("dispatch_outcome", "indeterminate");
+    assert_eq!(harness.result(), "indeterminate");
+    let active = harness.state()["active"].clone();
+    let document = status(&harness);
+    let found = concerns(&document);
+    // A judged pass is not a settled governed attempt.
+    assert_eq!(found[1].1, "PRESENT");
+    let (id, state, reason) = &found[5];
+    assert_eq!(id, "remediation.consumer.attempt-settled");
+    assert_eq!(state, "ABSENT");
+    assert!(reason.contains("reconciliation_required"), "{reason}");
+    let facts = &document["concerns"][5]["observation"]["facts"];
+    for key in ["episode", "campaign", "issuance", "attempt", "phase"] {
+        assert_eq!(facts[key], active[key], "{key}");
+    }
+
+    harness.control("dispatch_outcome", "success");
+    assert_eq!(harness.result(), "completed");
+    let found = concerns(&status(&harness));
+    assert_eq!(found[5].1, "PRESENT", "{}", found[5].2);
 }
 
 #[test]
@@ -1429,7 +1457,9 @@ fn status_reports_a_stale_or_failed_last_pass() {
     let document = status(&harness);
     assert_eq!(
         states(&document),
-        ["ABSENT", "PRESENT", "PRESENT", "PRESENT", "PRESENT"]
+        [
+            "ABSENT", "PRESENT", "PRESENT", "PRESENT", "PRESENT", "PRESENT"
+        ]
     );
     assert!(concerns(&document)[0].2.contains("s ago"));
 
@@ -1438,7 +1468,9 @@ fn status_reports_a_stale_or_failed_last_pass() {
     let document = status(&harness);
     assert_eq!(
         states(&document),
-        ["PRESENT", "ABSENT", "PRESENT", "PRESENT", "UNKNOWN"]
+        [
+            "PRESENT", "ABSENT", "PRESENT", "PRESENT", "UNKNOWN", "UNKNOWN"
+        ]
     );
     assert!(
         concerns(&document)[1].2.contains("state.json"),
@@ -1539,7 +1571,9 @@ fn a_streak_of_identical_input_failures_journals_once_then_summarizes() {
     let document = status(&harness);
     assert_eq!(
         states(&document),
-        ["PRESENT", "PRESENT", "PRESENT", "PRESENT", "ABSENT"]
+        [
+            "PRESENT", "PRESENT", "PRESENT", "PRESENT", "ABSENT", "PRESENT"
+        ]
     );
     let extension = &document["extensions"]["constellation.remediation-consumer"];
     assert_eq!(extension["repeat_reason"], "nq_input_not_ok");
@@ -1586,7 +1620,7 @@ fn a_streak_of_identical_input_failures_journals_once_then_summarizes() {
     assert!(record["repeat_reason"].is_null());
     assert_eq!(record["repeat_count"], 0);
     assert!(record["repeat_unsummarized"].is_null());
-    assert_eq!(states(&status(&harness)), ["PRESENT"; 5]);
+    assert_eq!(states(&status(&harness)), ["PRESENT"; 6]);
 
     // Back to failing inputs: the idle streak ends with its summary and the
     // new abstention streak starts with a full record.

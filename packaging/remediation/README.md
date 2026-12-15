@@ -26,10 +26,15 @@ accuracy. The consumer still enforces its configured window margin.
 `constellation-remediation-consumer --config PATH --status` emits
 `project.ops.status/v1` for the estate collector. It reads the state
 directory without creating it, taking the pass lock, or running a pass.
-The five required concerns report pass freshness and success, journal
-headroom and critical usage, and input health. Pass observations expire
-after 120 seconds. Input health describes the report selection in the last
-pass and is not applicable when that pass did not read the report.
+The six required concerns report pass freshness and success, journal
+headroom and critical usage, input health, and whether a dispatched attempt
+still lacks an exact settlement. Pass observations expire after 120 seconds.
+Input health describes the report selection in the last pass and is not
+applicable when that pass did not read the report. `attempt-settled` is
+absent from dispatch until the consumer holds Docket's settlement, so an
+indeterminate attempt stays visible after its pass is judged; it is unknown
+when `state.json` is unreadable. It is collected only where the estate
+supervises the consumer.
 `--check-config` reports the journal byte and generation bounds and the
 sealed segment count without creating or locking state.
 

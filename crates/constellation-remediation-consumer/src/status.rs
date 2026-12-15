@@ -4,8 +4,9 @@
 //! `last-pass.json`, lists `journal.sealed.*` and stats `journal.jsonl`.
 //!
 //! It answers whether the consumer has recently and successfully checked for
-//! work (not whether there was work), and whether sealed journal generations
-//! still have headroom before operator custody is due.
+//! work (not whether there was work), whether sealed journal generations
+//! still have headroom before operator custody is due, and whether a governed
+//! attempt it dispatched still awaits an exact settlement (from `state.json`).
 
 use std::path::Path;
 
@@ -13,8 +14,8 @@ use serde_json::{Value, json};
 
 use crate::report::INPUT_FAILURES;
 use crate::store::{
-    LastPass, MAX_JOURNAL_BYTES, MAX_SEALED_JOURNALS, live_journal_bytes, read_last_pass,
-    sealed_journal_count, stamp,
+    LastPass, MAX_JOURNAL_BYTES, MAX_SEALED_JOURNALS, STATE_SCHEMA, State, live_journal_bytes,
+    read_last_pass, sealed_journal_count, stamp,
 };
 
 pub const STATUS_SCHEMA: &str = "project.ops.status/v1";
@@ -192,6 +193,62 @@ fn inputs_ok(last: &Result<LastPass, String>, generated: &str) -> Observed {
     }
 }
 
+/// A dispatched attempt is unsettled until the consumer holds Docket's exact
+/// settlement for it. A pass that judged `indeterminate` is still a judged
+/// pass, so `pass-succeeding` cannot carry this; operators need it separately.
+fn attempt_settled(dir: &Path, generated: &str) -> Observed {
+    let path = dir.join("state.json");
+    let state = if path.exists() {
+        std::fs::read(&path)
+            .map_err(|error| format!("read state.json: {error}"))
+            .and_then(|bytes| {
+                serde_json::from_slice::<State>(&bytes)
+                    .map_err(|error| format!("state.json: {error}"))
+            })
+            .and_then(|state| {
+                if state.schema == STATE_SCHEMA {
+                    Ok(Some(state))
+                } else {
+                    Err(format!("state.json schema is not {STATE_SCHEMA}"))
+                }
+            })
+    } else {
+        Ok(None)
+    };
+    let (state, reason, facts) = match state {
+        Err(error) => ("UNKNOWN", error, json!({})),
+        Ok(state) => match state.and_then(|state| state.active) {
+            Some(episode) if episode.dispatch_started && episode.settlement.is_none() => (
+                "ABSENT",
+                format!(
+                    "dispatched attempt {} has no exact settlement (phase {}); its outcome is unknown until reconciled",
+                    episode.attempt.as_deref().unwrap_or("not yet recorded"),
+                    episode.phase
+                ),
+                json!({
+                    "episode": episode.episode,
+                    "campaign": episode.campaign,
+                    "issuance": episode.issuance,
+                    "attempt": episode.attempt,
+                    "phase": episode.phase,
+                    "window_until": episode.window_until,
+                }),
+            ),
+            _ => (
+                "PRESENT",
+                "no dispatched attempt awaits settlement".to_owned(),
+                json!({}),
+            ),
+        },
+    };
+    Observed {
+        state,
+        reason,
+        observed_at: generated.to_owned(),
+        facts,
+    }
+}
+
 fn generations(sealed: Option<usize>, bound: usize, generated: &str) -> Observed {
     let facts = json!({
         "sealed_segments": sealed,
@@ -256,6 +313,12 @@ pub fn document(dir: &Path, now_ms: u64, version: &str) -> Value {
             "inputs-ok",
             "The consumer's last pass read a fresh, well-formed report whose NQ inputs were ok.",
             inputs_ok(&last, &generated),
+        ),
+        concern(
+            "remediation.consumer.attempt-settled",
+            "attempt-settled",
+            "No governed attempt the consumer dispatched is still without an exact settlement.",
+            attempt_settled(dir, &generated),
         ),
     ];
     let last_pass = last.as_ref().ok();
