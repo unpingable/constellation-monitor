@@ -1146,7 +1146,7 @@ fn nightshift(context: &Context<'_>, input: &NightshiftInput, read: &mut InputsR
         error: None,
         identity: Value::Null,
     };
-    let newest = match newest_closed_cycle(&input.store_path) {
+    let newest = match newest_closed_cycle_at(&input.store_path, context.now) {
         Ok(newest) => newest,
         Err(error) => {
             if input.require_cycle_support {
@@ -1263,6 +1263,10 @@ fn apply_local_filesystem_boot(
 
 /// The newest closed cycle (id, `updated_at` seconds), read-only.
 pub fn newest_closed_cycle(path: &Path) -> Result<Option<(String, i64)>, String> {
+    newest_closed_cycle_at(path, i64::MAX)
+}
+
+fn newest_closed_cycle_at(path: &Path, now: i64) -> Result<Option<(String, i64)>, String> {
     if !path.is_file() {
         return Err(format!("{} is not a readable file", path.display()));
     }
@@ -1280,7 +1284,7 @@ pub fn newest_closed_cycle(path: &Path) -> Result<Option<(String, i64)>, String>
     let mut statement = connection
         .prepare(
             "SELECT cycle_id, updated_at FROM canonical_observation_cycles \
-             WHERE status = 'closed' ORDER BY updated_at DESC LIMIT 16",
+             WHERE status = 'closed' ORDER BY updated_at DESC",
         )
         .map_err(|error| format!("cannot query canonical_observation_cycles: {error}"))?;
     let rows = statement
@@ -1289,11 +1293,20 @@ pub fn newest_closed_cycle(path: &Path) -> Result<Option<(String, i64)>, String>
         })
         .map_err(|error| format!("cannot query canonical_observation_cycles: {error}"))?;
     let mut newest: Option<(String, i64)> = None;
+    // Apply the existing candidate limit after excluding closes invisible to this pass.
+    let mut remaining = 16;
     for row in rows {
         let (cycle_id, updated_at) = row.map_err(|error| error.to_string())?;
         let seconds = rfc3339_seconds(&updated_at)?;
+        if seconds > now {
+            continue;
+        }
         if newest.as_ref().is_none_or(|(_, best)| *best < seconds) {
             newest = Some((cycle_id, seconds));
+        }
+        remaining -= 1;
+        if remaining == 0 {
+            break;
         }
     }
     Ok(newest)

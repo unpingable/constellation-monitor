@@ -329,6 +329,95 @@ fn nightshift_input(report: &Value) -> &Value {
 }
 
 #[test]
+fn cycle_closing_during_pass_uses_previous_current_cycle() {
+    let mut harness = Harness::new();
+    configure(&mut harness, Some(true));
+    let previous = cycle("current");
+    insert(&harness, &previous);
+    let mut later = cycle("condition-present");
+    later["updated_at"] = json!(rfc3339(AT + 1));
+    seal(&mut later, "state_digest");
+    insert(&harness, &later);
+
+    let report = harness.evaluate(AT);
+    let input = nightshift_input(&report);
+    assert_eq!(input["status"], "ok", "{input}");
+    assert_eq!(input["identity"]["cycle_id"], previous["cycle_id"]);
+    assert_eq!(report["exit_code"], 0);
+
+    let report = harness.evaluate(AT + 1);
+    let input = nightshift_input(&report);
+    assert_eq!(input["status"], "ok", "{input}");
+    assert_eq!(input["identity"]["cycle_id"], later["cycle_id"]);
+}
+
+#[test]
+fn cycle_closing_during_pass_leaves_only_future_cycle_unavailable() {
+    for (require_support, cause) in [(true, "unreadable"), (false, "empty")] {
+        let mut harness = Harness::new();
+        configure(&mut harness, Some(require_support));
+        let mut later = cycle("current");
+        later["updated_at"] = json!(rfc3339(AT + 1));
+        seal(&mut later, "state_digest");
+        insert(&harness, &later);
+
+        let report = harness.evaluate(AT);
+        let input = nightshift_input(&report);
+        assert_eq!(input["status"], "unavailable", "{input}");
+        assert!(input["identity"].is_null(), "{input}");
+        assert_eq!(causes(input), [cause]);
+        assert_eq!(report["exit_code"], 3);
+    }
+}
+
+#[test]
+fn cycle_closing_during_pass_does_not_hide_stale_recurrence() {
+    let mut harness = Harness::new();
+    configure(&mut harness, Some(true));
+    let previous = cycle("current");
+    insert(&harness, &previous);
+    let now = AT + 1800;
+    let mut later = cycle("condition-present");
+    later["updated_at"] = json!(rfc3339(now + 1));
+    seal(&mut later, "state_digest");
+    insert(&harness, &later);
+
+    let report = harness.evaluate(now);
+    let recurrence = report["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["rule"] == "nightshift-recurrence-missing")
+        .unwrap();
+    assert_eq!(recurrence["observation"], "present", "{recurrence}");
+    let input = nightshift_input(&report);
+    assert_eq!(input["identity"]["cycle_id"], previous["cycle_id"]);
+}
+
+#[test]
+fn cycle_closing_during_pass_does_not_fall_back_from_row_snapshot_mismatch() {
+    let mut harness = Harness::new();
+    configure(&mut harness, Some(true));
+    insert(&harness, &cycle("current"));
+    let newest = cycle("condition-present");
+    insert(&harness, &newest);
+    rusqlite::Connection::open(harness.path("nightshift.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE canonical_observation_cycles SET version = version + 1 WHERE cycle_id = ?1",
+            [newest["cycle_id"].as_str().unwrap()],
+        )
+        .unwrap();
+
+    let report = harness.evaluate(AT);
+    let input = nightshift_input(&report);
+    assert_eq!(input["status"], "unavailable", "{input}");
+    assert_eq!(causes(input), ["unreadable"]);
+    assert_eq!(input["identity"]["cycle_id"], newest["cycle_id"]);
+    assert_eq!(report["exit_code"], 3);
+}
+
+#[test]
 fn local_boot_old_current_is_not_current_while_recurrence_stays_clear() {
     let mut harness = Harness::new();
     configure_local_boot(&mut harness, true);
