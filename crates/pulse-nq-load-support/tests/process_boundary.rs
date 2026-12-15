@@ -184,9 +184,33 @@ fn real_roles_cross_the_process_boundary_without_resolver_generation() {
     let output = child.wait_with_output().expect("resolver output");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
-    assert!(stderr.contains("skipped 1 invalid receipt"), "{stderr}");
+    assert!(stderr.contains("encountered 1 receipt failure"), "{stderr}");
     assert_eq!(fs::read(&torn).unwrap(), b"{");
     let support: QualifiedSupportV1 = serde_json::from_slice(&output.stdout).expect("support");
+    let mut report = Command::new(&resolver)
+        .arg("--report")
+        .env("PULSE_LOAD_SUPPORT_CONFIG", &config_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    report
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_jcs::to_vec(&query).unwrap())
+        .unwrap();
+    let report = report.wait_with_output().unwrap();
+    assert!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(report["encountered_receipt_failures"], 1);
+    assert_eq!(report["receipts_read"], 2);
+    assert_eq!(report["support"]["query_id"], query.query_id);
     let receipt_bytes = fs::read(receipt_path).expect("native receipt");
     eprintln!(
         "native receiver receipt: {}",

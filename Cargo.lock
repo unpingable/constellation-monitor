@@ -703,6 +703,7 @@ name = "pulse-nq-load-support"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "rustix",
  "serde",
  "serde_jcs",
  "serde_json",

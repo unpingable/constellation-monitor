@@ -5,7 +5,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use pulse_nq_load_support::{
-    LoadSupportConfigV1, PresentEvidenceQueryV1, ingest, produce, resolve,
+    LoadSupportConfigV1, PresentEvidenceQueryV1, ingest, produce, resolve_report,
 };
 
 fn main() {
@@ -62,8 +62,8 @@ fn role_command(role: &str, args: &[String]) -> Result<(), String> {
 }
 
 fn resolver_command(args: &[String]) -> Result<(), String> {
-    if !args.is_empty() {
-        return Err("pulse-support-resolver accepts no arguments".into());
+    if !args.is_empty() && args != ["--report"] {
+        return Err("usage: pulse-support-resolver [--report]".into());
     }
     let config_path = env::var_os("PULSE_LOAD_SUPPORT_CONFIG")
         .ok_or_else(|| "PULSE_LOAD_SUPPORT_CONFIG is required".to_owned())?;
@@ -82,8 +82,19 @@ fn resolver_command(args: &[String]) -> Result<(), String> {
     }
     let query: PresentEvidenceQueryV1 =
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    let support = resolve(&config, &query)?;
-    let output = serde_jcs::to_vec(&support).map_err(|error| error.to_string())?;
+    let report = resolve_report(&config, &query)?;
+    if report.encountered_receipt_failures > 0 {
+        eprintln!(
+            "pulse-support-resolver: encountered {} receipt failure(s)",
+            report.encountered_receipt_failures
+        );
+    }
+    let output = if args.is_empty() {
+        serde_jcs::to_vec(&report.support)
+    } else {
+        serde_jcs::to_vec(&report)
+    }
+    .map_err(|error| error.to_string())?;
     std::io::stdout()
         .write_all(&output)
         .map_err(|error| error.to_string())?;

@@ -20,6 +20,7 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, VerifyingKey};
+use rustix::fs::{FlockOperation, RenameFlags, flock, renameat_with};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -54,6 +55,9 @@ const PROC_LOADAVG: &str = "/proc/loadavg";
 const PROC_UPTIME: &str = "/proc/uptime";
 const PROC_BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 const MAX_SOURCE_BYTES: usize = 4_096;
+// Intake makes room before publication. Resolution never scans the archive.
+const MAX_ACTIVE_RECEIPTS: usize = 8;
+const MAX_DIRECTORY_ENTRIES: usize = 64;
 const MAX_RECEIPT_BYTES: usize = 128 * 1_024;
 const SIGNATURE_DOMAIN: &[u8] = b"pulse/nq-host-load-pressure-support/evidence/v1\0";
 
@@ -429,11 +433,28 @@ fn ingest_with(
         return Err("producer occurrence does not match requested acquisition ID".into());
     }
     let receipt_path = occurrence_path(&config.receipt_directory, acquisition_id);
-    if receipt_path.exists() {
-        let existing = read_receipt(&receipt_path).map_err(|error| error.to_string())?;
+    let directory = File::open(&config.receipt_directory).map_err(|e| e.to_string())?;
+    flock(&directory, FlockOperation::LockExclusive).map_err(|e| e.to_string())?;
+    let archive = config.receipt_directory.join("archive");
+    if archive.try_exists().map_err(|e| e.to_string())?
+        && !fs::symlink_metadata(&archive)
+            .map_err(|e| e.to_string())?
+            .is_dir()
+    {
+        return Err("receipt archive must be a non-symlink directory".into());
+    }
+    for path in [&receipt_path, &occurrence_path(&archive, acquisition_id)] {
+        let existing = match read_receipt(path) {
+            Ok(receipt) => receipt,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.to_string()),
+        };
         verify_receipt(config, &existing)?;
         if existing.evidence != envelope {
             return Err("replayed acquisition conflicts with the retained exact envelope".into());
+        }
+        if !existing.ordered() {
+            return Err("receipt predates its signed observation".into());
         }
         return Ok(existing.receipt_id);
     }
@@ -455,6 +476,7 @@ fn ingest_with(
         expiry_tick_ms,
     };
     receipt.receipt_id = object_id(&receipt, "receipt_id")?;
+    retire_history(config, &directory, &archive, &receipt.received_at.clock_id)?;
     write_create_new(&receipt_path, &canonical_bytes(&receipt)?, 0o640)?;
     Ok(receipt.receipt_id)
 }
@@ -463,29 +485,73 @@ pub fn resolve(
     config: &LoadSupportConfigV1,
     query: &PresentEvidenceQueryV1,
 ) -> Result<QualifiedSupportV1, String> {
-    resolve_with(config, query, &LinuxBootClock)
+    Ok(resolve_report(config, query)?.support)
 }
 
+/// Operator output. Keep the closed Nightshift result and its ID unchanged.
+#[derive(Serialize)]
+pub struct ResolutionReport {
+    pub support: QualifiedSupportV1,
+    pub receipts_read: usize,
+    /// Read, parse and validation failures encountered in this active scan only.
+    pub encountered_receipt_failures: usize,
+}
+
+pub fn resolve_report(
+    config: &LoadSupportConfigV1,
+    query: &PresentEvidenceQueryV1,
+) -> Result<ResolutionReport, String> {
+    resolve_report_with(config, query, &LinuxBootClock)
+}
+
+#[cfg(test)]
 fn resolve_with(
     config: &LoadSupportConfigV1,
     query: &PresentEvidenceQueryV1,
     clock: &impl AuthorityClock,
 ) -> Result<QualifiedSupportV1, String> {
+    Ok(resolve_report_with(config, query, clock)?.support)
+}
+
+fn resolve_report_with(
+    config: &LoadSupportConfigV1,
+    query: &PresentEvidenceQueryV1,
+    clock: &impl AuthorityClock,
+) -> Result<ResolutionReport, String> {
     config.validate()?;
     validate_query(config, query)?;
     let boot = clock.now()?.clock_id;
-    let latest = latest_receipt(config, &boot)?;
+    let scan = latest_receipt(config, &boot)?;
     // Evaluate at the end of the scan. Reading history must not extend reliance.
     let now = clock.now()?;
+    let mut latest = scan.latest.map(|(_, receipt)| receipt);
+    // A signed future observation is a contradiction even if a faulty
+    // receiver stamped it in the past. Never use reversed custody as support.
+    if let Some((_, reversed)) = scan.reversed {
+        if reversed.evidence.evidence.observed_at.tick_ms > now.tick_ms
+            && latest
+                .as_ref()
+                .is_none_or(|prior| reversed.order() > prior.order())
+        {
+            latest = Some(reversed);
+        }
+    }
     let latest = latest.filter(|_| now.clock_id == boot);
     let (standing, expiry, evidence_refs, contradiction_refs) = match latest {
         None => (QualifiedStandingV1::Unknown, None, vec![], vec![]),
-        Some(receipt) if receipt.received_at.tick_ms > now.tick_ms => (
-            QualifiedStandingV1::Contradictory,
-            None,
-            vec![],
-            vec![receipt.evidence.evidence.evidence_id],
-        ),
+        // All three readings use the same kernel boot clock, so no positive
+        // skew is necessary.
+        Some(receipt)
+            if receipt.evidence.evidence.observed_at.tick_ms > now.tick_ms
+                || receipt.received_at.tick_ms > now.tick_ms =>
+        {
+            (
+                QualifiedStandingV1::Contradictory,
+                None,
+                vec![],
+                vec![receipt.evidence.evidence.evidence_id],
+            )
+        }
         Some(receipt) if now.tick_ms >= receipt.reliance_expiry() => (
             QualifiedStandingV1::Expired,
             Some(SupportExpiryV1 {
@@ -537,7 +603,11 @@ fn resolve_with(
         contradiction_refs,
     };
     support.support_id = object_id(&support, "support_id")?;
-    Ok(support)
+    Ok(ResolutionReport {
+        support,
+        receipts_read: scan.read,
+        encountered_receipt_failures: scan.failures,
+    })
 }
 
 fn validate_query(
@@ -577,6 +647,10 @@ fn validate_query(
 }
 
 impl ReceivedLoadPressureSupportV1 {
+    fn ordered(&self) -> bool {
+        self.received_at.tick_ms >= self.evidence.evidence.observed_at.tick_ms
+    }
+
     fn reliance_expiry(&self) -> u64 {
         // Source age is inclusive, receiver expiry exclusive. A late intake
         // cannot give an old signed observation another five minutes.
@@ -590,55 +664,129 @@ impl ReceivedLoadPressureSupportV1 {
     }
 }
 
-fn latest_receipt(
-    config: &LoadSupportConfigV1,
-    boot: &str,
-) -> Result<Option<ReceivedLoadPressureSupportV1>, String> {
-    let entries = match fs::read_dir(&config.receipt_directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+#[derive(Default)]
+struct ReceiptScan {
+    latest: Option<(PathBuf, ReceivedLoadPressureSupportV1)>,
+    reversed: Option<(PathBuf, ReceivedLoadPressureSupportV1)>,
+    failed_path: Option<PathBuf>,
+    read: usize,
+    failures: usize,
+}
+
+fn scan_receipts(config: &LoadSupportConfigV1, boot: &str, paths: &[PathBuf]) -> ReceiptScan {
+    let mut scan = ReceiptScan::default();
+    for path in paths {
+        scan.read += 1;
+        let candidate = read_receipt(path)
+            .map_err(|e| e.to_string())
+            .and_then(|receipt| {
+                verify_receipt(config, &receipt)?;
+                Ok(receipt)
+            });
+        let Ok(receipt) = candidate else {
+            scan.failures += 1;
+            scan.failed_path.get_or_insert_with(|| path.clone());
+            continue;
+        };
+        let winner = if receipt.ordered() {
+            &mut scan.latest
+        } else {
+            scan.failures += 1;
+            &mut scan.reversed
+        };
+        if receipt.received_at.clock_id == boot
+            && winner
+                .as_ref()
+                .is_none_or(|(_, prior)| receipt.order() > prior.order())
+        {
+            *winner = Some((path.clone(), receipt));
+        }
+    }
+    scan
+}
+
+#[derive(Default)]
+struct ActivePaths {
+    receipts: Vec<PathBuf>,
+    abandoned: Vec<PathBuf>,
+}
+
+fn active_paths(directory: &Path, bounded: bool) -> Result<ActivePaths, String> {
+    let mut paths = ActivePaths::default();
+    for (i, entry) in fs::read_dir(directory)
+        .map_err(|e| e.to_string())?
+        .enumerate()
+    {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            paths.receipts.push(path);
+        } else if !bounded
+            && entry.file_name().as_encoded_bytes().starts_with(b".tmp")
+            && entry.file_type().map_err(|e| e.to_string())?.is_file()
+        {
+            // Intake holds the exclusive lock, so no live receiver owns a temp.
+            paths.abandoned.push(path);
+        }
+        if bounded && (i >= MAX_DIRECTORY_ENTRIES || paths.receipts.len() > MAX_ACTIVE_RECEIPTS) {
+            // Never select from a partial view of an unmigrated store.
+            return Err("oversized active receipt directory requires receiver intake".into());
+        }
+    }
+    Ok(paths)
+}
+
+fn latest_receipt(config: &LoadSupportConfigV1, boot: &str) -> Result<ReceiptScan, String> {
+    let directory = match File::open(&config.receipt_directory) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ReceiptScan::default());
+        }
         Err(error) => return Err(error.to_string()),
     };
-    // Stream one bounded record at a time. Only a verified receipt can set
-    // the high-water mark, regardless of directory order or previous boots.
-    let mut latest: Option<ReceivedLoadPressureSupportV1> = None;
-    let mut skipped = 0_u64;
-    for entry in entries {
-        let entry = entry.map_err(|error| error.to_string())?;
-        let path = entry.path();
-        if path.extension().is_none_or(|ext| ext != "json")
-            || !entry
-                .file_type()
-                .map_err(|error| error.to_string())?
-                .is_file()
+    flock(&directory, FlockOperation::LockShared).map_err(|e| e.to_string())?;
+    let paths = active_paths(&config.receipt_directory, true)?;
+    Ok(scan_receipts(config, boot, &paths.receipts))
+}
+
+// Only intake moves custody. Keep the highest verified same-boot receipt
+// (including an expired or contradictory winner) and one failure for diagnosis.
+// This also migrates legacy flat stores on first fresh intake. A crash between
+// moves leaves the winner in place and replay can find either location.
+fn retire_history(
+    config: &LoadSupportConfigV1,
+    directory: &File,
+    archive: &Path,
+    boot: &str,
+) -> Result<(), String> {
+    let paths = active_paths(&config.receipt_directory, false)?;
+    if paths.receipts.len() < MAX_ACTIVE_RECEIPTS && paths.abandoned.is_empty() {
+        return Ok(());
+    }
+    let scan = scan_receipts(config, boot, &paths.receipts);
+    fs::create_dir_all(archive).map_err(|e| e.to_string())?;
+    let destination = File::open(archive).map_err(|e| e.to_string())?;
+    let mut moved = Ok(());
+    for path in paths.receipts.iter().chain(&paths.abandoned) {
+        if scan.latest.as_ref().is_some_and(|(p, _)| p == path)
+            || scan.reversed.as_ref().is_some_and(|(p, _)| p == path)
+            || Some(path) == scan.failed_path.as_ref()
         {
             continue;
         }
-        let receipt = match read_receipt(&path) {
-            Ok(receipt) => receipt,
-            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-                skipped += 1;
-                continue;
-            }
-            Err(error) => return Err(error.to_string()),
-        };
-        if receipt.received_at.clock_id != boot
-            || latest
-                .as_ref()
-                .is_some_and(|prior| receipt.order() <= prior.order())
+        let name = path.file_name().ok_or("missing receipt file name")?;
+        if let Err(error) =
+            renameat_with(directory, name, &destination, name, RenameFlags::NOREPLACE)
         {
-            continue;
+            moved = Err(format!("cannot retire receipt: {error}"));
+            break;
         }
-        if verify_receipt(config, &receipt).is_err() {
-            skipped += 1;
-            continue;
-        }
-        latest = Some(receipt);
     }
-    if skipped > 0 {
-        eprintln!("pulse-support-resolver: skipped {skipped} invalid receipt(s)");
-    }
-    Ok(latest)
+    // A failed move can follow successful moves. Sync both sides of the
+    // completed renames before returning the error to the receiver.
+    destination.sync_all().map_err(|e| e.to_string())?;
+    directory.sync_all().map_err(|e| e.to_string())?;
+    moved
 }
 
 fn verify_envelope(
@@ -692,6 +840,8 @@ fn verify_envelope(
         .map_err(|_| "producer signature verification failed".to_owned())
 }
 
+// Verify bindings before interpreting a temporal contradiction. Intake and
+// replay separately require ordered clocks, even for a correctly signed source.
 fn verify_receipt(
     config: &LoadSupportConfigV1,
     receipt: &ReceivedLoadPressureSupportV1,
@@ -703,7 +853,6 @@ fn verify_receipt(
     require_digest("receipt_id", &receipt.receipt_id)?;
     require_token("received_at.clock_id", &receipt.received_at.clock_id)?;
     if receipt.received_at.clock_id != receipt.evidence.evidence.observed_at.clock_id
-        || receipt.received_at.tick_ms < receipt.evidence.evidence.observed_at.tick_ms
         || receipt.expiry_tick_ms
             != receipt
                 .received_at
@@ -1076,7 +1225,7 @@ mod tests {
     }
 
     #[test]
-    fn nq_host_profile_matches_compiled_evaluator() {
+    fn nq_host_profile_matches_paired_identity_preimage() {
         // NQ 6014b26482c63f0e3c94e7f8554f34dfe38810e0, nq-profiles/src/identity.rs.
         // Inputs from host::MODULE.descriptor(), EVALUATOR_SOURCE_DIGEST and
         // nq_protocol::HELPER_PROTOCOL_VERSION with NQ's locked workspace.
@@ -1107,24 +1256,30 @@ mod tests {
             tick_ms: Cell::new(0),
         };
         let week = 7 * 24 * 12;
+        let archive = config.receipt_directory.join("archive");
         for i in 1..=week {
             let id = format!("support:{i}");
             let tick = i * 300_000;
             acquire(&config, &id, "0.50", tick, &reads);
-            if i == 1025 || i == week {
+            if [8, 9, 1025, week].contains(&i) {
                 clock.tick_ms.set(tick + 2);
-                let support = resolve_with(&config, &query(&config), &clock).unwrap();
+                let report = resolve_report_with(&config, &query(&config), &clock).unwrap();
+                assert!(report.receipts_read <= 8);
+                assert_eq!(report.encountered_receipt_failures, 0);
+                let support = report.support;
                 let latest =
                     read_envelope(&occurrence_path(&config.outgoing_directory, &id)).unwrap();
                 assert_eq!(support.standing, QualifiedStandingV1::Current);
                 assert_eq!(support.evidence_refs, vec![latest.evidence.evidence_id]);
-                assert_eq!(
-                    fs::read_dir(&config.receipt_directory).unwrap().count() as u64,
-                    i
-                );
+                let retired = if i == 8 {
+                    0
+                } else {
+                    fs::read_dir(&archive).unwrap().count()
+                };
+                assert_eq!(report.receipts_read + retired, i as usize);
             }
         }
-        let prior = read_receipt(&occurrence_path(&config.receipt_directory, "support:1")).unwrap();
+        let prior = read_receipt(&occurrence_path(&archive, "support:1")).unwrap();
         assert_eq!(
             ingest_with(&config, "support:1", &clock).unwrap(),
             prior.receipt_id
@@ -1156,6 +1311,146 @@ mod tests {
         assert_eq!(support.evidence_refs, vec![id]);
         assert!(write_create_new(&torn, b"replacement", 0o640).is_err());
         assert_eq!(fs::read(torn).unwrap(), b"{");
+    }
+
+    #[test]
+    fn future_observation_with_past_intake_is_a_contradiction() {
+        let (_root, config) = fixture();
+        acquire(&config, "future", "1", 4_000, &Cell::new(0));
+        let path = occurrence_path(&config.receipt_directory, "future");
+        // Production intake refuses this order. Preserve the signed observation
+        // but independently set and reseal a faulty receiver's custody record.
+        let mut receipt = read_receipt(&path).unwrap();
+        receipt.received_at.tick_ms = 100;
+        receipt.expiry_tick_ms = 300_100;
+        receipt.receipt_id = object_id(&receipt, "receipt_id").unwrap();
+        fs::write(&path, canonical_bytes(&receipt).unwrap()).unwrap();
+        let clock = FixedClock {
+            clock_id: "clock:boot-one",
+            tick_ms: Cell::new(200),
+        };
+        let support = resolve_with(&config, &query(&config), &clock).unwrap();
+        assert_eq!(support.standing, QualifiedStandingV1::Contradictory);
+        assert_eq!(
+            support.contradiction_refs,
+            [receipt.evidence.evidence.evidence_id]
+        );
+        assert!(support.evidence_refs.is_empty() && support.expiry.is_none());
+        clock.tick_ms.set(4_001);
+        let report = resolve_report_with(&config, &query(&config), &clock).unwrap();
+        assert_eq!(report.support.standing, QualifiedStandingV1::Unknown);
+        assert_eq!(report.encountered_receipt_failures, 1);
+        assert!(ingest_with(&config, "future", &clock).is_err());
+    }
+
+    #[test]
+    fn source_age_is_inclusive_even_with_delayed_intake() {
+        let (_root, config) = fixture();
+        let clock = FixedClock {
+            clock_id: "clock:boot-one",
+            tick_ms: Cell::new(100),
+        };
+        let source = FixedSource {
+            load: "1",
+            cpus: 2,
+            reads: &Cell::new(0),
+        };
+        produce_with(&config, "delayed", &source, &clock).unwrap();
+        clock.tick_ms.set(50_000);
+        ingest_with(&config, "delayed", &clock).unwrap();
+        for (age, expected) in [
+            (300_000, QualifiedStandingV1::Current),
+            (300_001, QualifiedStandingV1::Expired),
+        ] {
+            clock.tick_ms.set(100 + age);
+            let support = resolve_with(&config, &query(&config), &clock).unwrap();
+            assert_eq!(support.standing, expected);
+            assert_eq!(support.expiry.unwrap().tick, 300_101);
+        }
+    }
+
+    #[test]
+    fn intake_bounds_active_history_and_preserves_replay() {
+        let (_root, config) = fixture();
+        let first = acquire(&config, "first", "1", 100, &Cell::new(0));
+        let first_path = occurrence_path(&config.receipt_directory, "first");
+        let original = fs::read(&first_path).unwrap();
+        // Model a legacy store of torn writes, then a year-later acquisition.
+        for i in 0..1024 {
+            fs::write(config.receipt_directory.join(format!("old-{i}.json")), b"{").unwrap();
+        }
+        let year = 365 * 24 * 12 * 300_000_u64;
+        acquire(&config, "fresh", "1", year, &Cell::new(0));
+        let clock = FixedClock {
+            clock_id: "clock:boot-one",
+            tick_ms: Cell::new(year + 2),
+        };
+        let report = resolve_report_with(&config, &query(&config), &clock).unwrap();
+        assert_eq!(report.support.standing, QualifiedStandingV1::Current);
+        assert_eq!(report.receipts_read, 3);
+        assert_eq!(report.encountered_receipt_failures, 1);
+        let archive = config.receipt_directory.join("archive");
+        let retired = fs::read_dir(&archive)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(retired.len(), 1023);
+        for entry in retired {
+            assert_eq!(fs::read(entry.path()).unwrap(), b"{");
+        }
+        assert_eq!(ingest_with(&config, "first", &clock).unwrap(), first);
+        assert_eq!(fs::read(&first_path).unwrap(), original);
+    }
+
+    #[test]
+    fn report_counts_parse_read_and_signature_failures_only_in_active_store() {
+        let (_root, config) = fixture();
+        let clock = FixedClock {
+            clock_id: "clock:boot-one",
+            tick_ms: Cell::new(500),
+        };
+        acquire(&config, "good", "1", 100, &Cell::new(0));
+        acquire(&config, "bad", "5", 200, &Cell::new(0));
+        let path = occurrence_path(&config.receipt_directory, "bad");
+        let mut bad = read_receipt(&path).unwrap();
+        bad.evidence.signature_hex = "00".repeat(64);
+        bad.receipt_id = object_id(&bad, "receipt_id").unwrap();
+        fs::write(path, canonical_bytes(&bad).unwrap()).unwrap();
+        fs::write(config.receipt_directory.join("torn.json"), b"{").unwrap();
+        std::os::unix::fs::symlink("missing", config.receipt_directory.join("link.json")).unwrap();
+        let archive = config.receipt_directory.join("archive");
+        fs::create_dir(&archive).unwrap();
+        fs::write(archive.join("old.json"), b"{").unwrap();
+        let report = resolve_report_with(&config, &query(&config), &clock).unwrap();
+        assert_eq!(report.support.standing, QualifiedStandingV1::Current);
+        assert_eq!(report.receipts_read, 4);
+        assert_eq!(report.encountered_receipt_failures, 3);
+    }
+
+    #[test]
+    fn abandoned_temps_cannot_exhaust_the_directory_scan() {
+        let (_root, config) = fixture();
+        for i in 0..70 {
+            fs::write(
+                config.receipt_directory.join(format!(".tmp{i:06}")),
+                b"partial",
+            )
+            .unwrap();
+        }
+        acquire(&config, "fresh", "1", 100, &Cell::new(0));
+        let clock = FixedClock {
+            clock_id: "clock:boot-one",
+            tick_ms: Cell::new(200),
+        };
+        let report = resolve_report_with(&config, &query(&config), &clock).unwrap();
+        assert_eq!(report.support.standing, QualifiedStandingV1::Current);
+        assert_eq!(report.receipts_read, 1);
+        assert_eq!(
+            fs::read_dir(config.receipt_directory.join("archive"))
+                .unwrap()
+                .count(),
+            70
+        );
     }
 
     #[test]
