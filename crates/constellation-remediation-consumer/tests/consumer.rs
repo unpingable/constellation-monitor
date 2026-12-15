@@ -2232,9 +2232,9 @@ fn archive_indeterminate_refuses_settlement_busy_or_another_attempt() {
     lock.try_lock().unwrap();
     refuse(&active, "busy");
     drop(lock);
-    h.control("refuse_inspect-indeterminate", "receipt available");
+    h.control("refuse_archive-indeterminate", "receipt available");
     refuse(&active, "receipt available");
-    fs::remove_file(h.path("fake/refuse_inspect-indeterminate")).unwrap();
+    fs::remove_file(h.path("fake/refuse_archive-indeterminate")).unwrap();
     h.control("dispatch_outcome", "success");
     assert_eq!(h.result(), "completed");
     assert!(archive(&h, &active).is_err());
@@ -2290,6 +2290,8 @@ fn archive_indeterminate_recovers_after_rename_and_preserves_adjacent_files() {
     assert_eq!(states(&status(&h))[5], "ABSENT");
     assert_eq!(archive(&h, &active).unwrap(), first);
     assert_eq!(fs::read(disposition).unwrap(), original);
+    assert_eq!(h.events("campaign_archived").len(), 1);
+    assert_eq!(h.events("episode_closed").len(), 1);
     assert_eq!(h.closed_outcomes(), ["archived_indeterminate"]);
     assert_eq!(h.effects(), 1);
 }
@@ -2315,4 +2317,60 @@ fn archive_indeterminate_refuses_changed_machine_and_open_database() {
     assert_eq!(h.state()["active"], active);
     assert!(h.config().ag.database.exists());
     assert!(!h.path("campaign/archive").exists());
+}
+
+#[test]
+fn archive_indeterminate_waits_for_ag_commit_and_resumes_before_close() {
+    let (h, active) = archive_fixture();
+    let initial = h.state();
+    h.control("interrupt_archive", "after_rename");
+    assert!(archive(&h, &active).is_err());
+    assert_eq!(h.state(), initial);
+    assert_eq!(states(&status(&h))[5], "ABSENT");
+    assert!(!h.config().ag.database.exists());
+    fs::remove_file(h.path("fake/interrupt_archive")).unwrap();
+    let result = archive(&h, &active).unwrap();
+    assert_eq!(result["campaign"], active["campaign"]);
+    assert_eq!(h.closed_outcomes(), ["archived_indeterminate"]);
+    assert_eq!(states(&status(&h))[5], "PRESENT");
+}
+
+#[test]
+fn archive_indeterminate_rejects_wrong_ag_confirmation() {
+    let (h, active) = archive_fixture();
+    h.control("wrong_archive", "yes");
+    assert!(archive(&h, &active).unwrap_err().contains("exact campaign"));
+    assert_eq!(h.state()["active"], active);
+    assert_eq!(states(&status(&h))[5], "ABSENT");
+    fs::remove_file(h.path("fake/wrong_archive")).unwrap();
+    archive(&h, &active).unwrap();
+    assert_eq!(states(&status(&h))[5], "PRESENT");
+}
+
+#[test]
+fn archive_indeterminate_resumes_after_disposition_and_each_journal_append() {
+    let (h, active) = archive_fixture();
+    let state = h.path("state/state.json");
+    let journal = h.path("state/journal.jsonl");
+    let open = fs::read(&state).unwrap();
+    let initial_len = fs::read(&journal).unwrap().len();
+    let result = archive(&h, &active).unwrap();
+    let committed = fs::read(&journal).unwrap();
+    let first_event = committed[initial_len..]
+        .iter()
+        .position(|b| *b == b'\n')
+        .unwrap()
+        + initial_len
+        + 1;
+    for cut in [initial_len, first_event, committed.len()] {
+        fs::write(&state, &open).unwrap();
+        fs::write(&journal, &committed[..cut]).unwrap();
+        assert_eq!(states(&status(&h))[5], "ABSENT");
+        assert_eq!(archive(&h, &active).unwrap(), result);
+        assert_eq!(h.events("campaign_archived").len(), 1);
+        assert_eq!(h.events("episode_closed").len(), 1);
+        assert_eq!(h.closed_outcomes(), ["archived_indeterminate"]);
+        assert_eq!(states(&status(&h))[5], "PRESENT");
+        assert_eq!(h.effects(), 1);
+    }
 }

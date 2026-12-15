@@ -283,9 +283,12 @@ page at window expiry.
 
 Use this only when the enrolled unit's previous Start cannot be settled.
 Let normal recovery run first. A retained success or failure can still
-settle through Docket. A lost executor can instead leave a terminal
-**indeterminate** record after recovery. Observing the unit today cannot
-establish whether that Start took effect.
+settle through Docket. Archive requires AG and Docket to
+identify the same terminal **indeterminate** receipt as the executor.
+Docket can retain an earlier transport failure even after the executor
+records a terminal unknown. Different evidence digests block this command.
+Keep the episode open and preserve both records for investigation in that
+case. Observing the unit today cannot establish whether that Start took effect.
 
 1. As root, read `constellation-remediation-consumer --config
    /etc/constellation-remediation/consumer.toml --status`. Find the
@@ -308,22 +311,34 @@ constellation-remediation-consumer --config /etc/constellation-remediation/consu
   --observed-unit-state 'At 14:10 UTC systemctl showed active (running), no pending job.'
 ```
 
-The command takes the pass lock and calls AG's `inspect-indeterminate`
-against the exact enrolled plan. AG checks replay, pinned Docket inspection
-and the executor store under its execution lock. It refuses if recovery is
-busy, evidence is missing or inconsistent, the attempt is already settled
-or a receipt could settle it. If refused, inspect the diagnostic and allow ordinary
-recovery. Do not move the live database by hand for this case.
+The consumer holds its pass lock while AG's `archive-indeterminate` checks
+the exact enrolled campaign, plan, signed issuance, executor binding and
+terminal receipt. AG fences recovery, Docket settlement and executor access
+through the WAL checkpoint and move. Use the matching local AG and Docket
+versions with the original genesis-pinned files. Missing evidence, a busy
+writer, a changed binding, an unfinished reservation or a receipt that can
+settle the attempt causes refusal. Let ordinary recovery handle settleable
+receipts. Never move an indeterminate campaign by hand.
 
 On success the command prints `archived_indeterminate` and the archive
-path. Keep the database and private `disposition.json` together under
-`<database dir>/archive/<campaign>/`, along with the original Docket and
-executor stores in their existing locations. The disposition records the
-operator UID, time, reason, attestation, episode and AG inspection. The
-campaign stays at `reconciliation_required`. No settlement, non-occurrence,
-retry or completion is recorded. If interrupted before consumer closure,
-repeat the identical command to finish the move and closure against the
-retained evidence.
+path. Keep the following private files together under
+`<database dir>/archive/<campaign>/` and retain the original Docket and
+executor stores in place.
+
+- AG's `ag-disposition.json` preserves the request, operator UID and time,
+  reason, attestation, inspection and file digests. AG writes this before
+  retiring the checkpointed database and its intervention sidecars.
+- The archived database retains `reconciliation_required`. There is no new
+  settlement, non-occurrence, retry or completion.
+- The consumer's `disposition.json` preserves the episode and inspection.
+  The consumer writes it and closes the episode only after AG confirms the
+  exact archive and request.
+
+If interrupted before closure, repeat the identical consumer command.
+AG checks each file in both locations and finishes incomplete moves. The
+consumer can then finish journaling and closing the episode. If the evidence
+or testimony differs or an older partial move lacks AG's disposition, keep
+the timer paused and investigate the refusal. Preserve both locations.
 
 Check `--status` again. The concern now reads PRESENT with
 `facts.archived_indeterminate` naming the attempt. This means no active
@@ -357,7 +372,7 @@ normal checks, including available grant uses.
   one campaign are not used across episodes.
 - **Refused dispatch wedges.** When Docket refuses custody (grant exhausted,
   revoked, expired) AG stays at `authorization_consumed`: AG has no halt from
-  that state and the consumer never archives spent, unresolved authority.
+  that state and the consumer never automatically archives spent, unresolved authority.
   Later episodes abstain (`prior_campaign_unresolved`) and the evaluator
   pages at window expiry until the operator archives the campaign by hand
   (stop the timer; move `campaign.sqlite*` to `archive/`). Declared limit.

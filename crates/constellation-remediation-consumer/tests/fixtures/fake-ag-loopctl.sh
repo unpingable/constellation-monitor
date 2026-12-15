@@ -12,6 +12,7 @@ cmd="$1"; shift
 db=""; input=""; genesis=""; dsr=""; obsres=""; plan=""
 while [ $# -gt 0 ]; do
   case "$1" in
+    --request) request="$2"; shift 2;;
     --executor-plan) plan="$2"; shift 2;;
     --database) db="$2"; shift 2;;
     --input) input="$2"; shift 2;;
@@ -78,10 +79,49 @@ case "$cmd" in
     put campaign "$(field campaign "$genesis")"; put occurrence "$(field occurrence "$genesis")"
     put pc observation_required; snapshot;;
   status) [ -e "$db" ] || { echo "no campaign store" >&2; exit 1; }; snapshot;;
-  inspect-indeterminate)
+  archive-indeterminate)
     refuse
-    expect reconciliation_required
-    printf '{"current":%s,"executor":{"outcome":"indeterminate","attempt":"%s","receipt":"%s"}}\n' "$(snapshot)" "$ATT" "$D0";;
+    # Model AG's commit boundary only. The AG suite exercises the real
+    # campaign, executor evidence, writer fences and interrupted renames.
+    python3 - "$dir" "$db" "$request" "$ATT" "$ISS" <<'PY'
+import json, os, pathlib, sys
+control, db = map(pathlib.Path, sys.argv[1:3])
+request = json.loads(sys.argv[3])
+attempt, issuance = sys.argv[4:]
+target = db.parent / "archive" / request["campaign"]
+dest = target / db.name
+ledger = db.with_name(db.name + ".intervention-receipts")
+saved = target / ledger.name
+source = saved if saved.exists() else ledger
+read = lambda field: (source / field).read_text()
+if pathlib.Path(str(db)+"-wal").exists():
+    sys.exit("busy WAL")
+if (control/"dispatch_outcome").read_text().strip() != "indeterminate" or read("pc") != "reconciliation_required":
+    sys.exit("reconcilable")
+key = dict(campaign=read("campaign"), occurrence=read("occurrence"))
+if any(request[k] != v for k,v in dict(**key,attempt=attempt,issuance=issuance).items()):
+    sys.exit("wrong attempt")
+dispatch = dict(authorized=dict(issuance=dict(key=key)),custody=dict(issuance=issuance, attempt=attempt))
+snapshot = dict(state=dict(reconciliation_required=dict(dispatch=dispatch)))
+executor = dict(outcome="indeterminate",attempt=attempt,receipt=request["work"])
+evidence = dict(request=request, archive=str(target), operator_uid=os.geteuid(), at_unix_ms=123,
+                inspection=dict(current=snapshot, executor=executor))
+target.mkdir(parents=True, exist_ok=True)
+path = target/"ag-disposition.json"
+if path.exists() and json.loads(path.read_text()) != evidence:
+    sys.exit("changed request")
+path.write_text(json.dumps(evidence))
+if db.exists():
+    db.rename(dest)
+if (control/"interrupt_archive").exists():
+    sys.exit("interrupted")
+if ledger.exists():
+    ledger.rename(saved)
+if (control/"wrong_archive").exists():
+    evidence["request"]["campaign"] = attempt
+print(json.dumps(dict(outcome="archived_indeterminate", evidence=evidence)))
+PY
+    exit $?;;
   record-proposal) expect observation_required; refuse; put pc proposal_recorded; snapshot;;
   require-standing) expect proposal_recorded; refuse; put pc standing_required; snapshot;;
   decide) expect standing_required; refuse; put pc admissible_pending_authorization; snapshot;;

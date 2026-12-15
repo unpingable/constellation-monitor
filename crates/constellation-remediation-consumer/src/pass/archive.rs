@@ -11,7 +11,7 @@ fn io(error: std::io::Error) -> String {
     error.to_string()
 }
 
-// The AG status/inspection process has closed SQLite. A remaining WAL or
+// For ordinary retirement only, the AG status process has closed SQLite. A remaining WAL or
 // rollback journal could carry part of the campaign or mean another writer
 // is active. Never split one during retirement. Only move AG's own sidecars,
 // and rename the checkpointed campaign last.
@@ -134,14 +134,29 @@ pub fn archive_indeterminate(
     let parent = database.parent().ok_or("no campaign parent")?;
     let target = parent.join("archive").join(campaign);
     let archived_db = target.join(database.file_name().ok_or("no database name")?);
-    let moved = archived_db.try_exists().map_err(io)?;
-    if database.try_exists().map_err(io)? == moved {
-        return Err("expected exactly one live or archived campaign".into());
-    }
-    let source = if moved { &archived_db } else { database };
-    let inspection = external
-        .inspect_indeterminate(source, &active.plan)
+    let request = json!({
+        "campaign":campaign,"occurrence":active.occurrence,"issuance":active.issuance,
+        "attempt":attempt,"work":active.work,"reason":reason,"observed_unit_state":observed_unit_state,
+    });
+    let response = external
+        .archive_indeterminate(&active.plan, &request)
         .map_err(|failure| failure.summary())?;
+    let ag = &response["evidence"];
+    let recorded: Value =
+        serde_json::from_slice(&fs::read(target.join("ag-disposition.json")).map_err(io)?)
+            .map_err(|e| e.to_string())?;
+    if response["outcome"] != ARCHIVED
+        || ag != &recorded
+        || ag["archive"] != json!(target)
+        || ag["request"] != request
+        || ag["operator_uid"] != rustix::process::geteuid().as_raw()
+        || !ag["at_unix_ms"].is_u64()
+        || database.try_exists().map_err(io)?
+        || !archived_db.is_file()
+    {
+        return Err("AG did not archive this exact campaign and attestation".into());
+    }
+    let inspection = &ag["inspection"];
     let current = &inspection["current"];
     let executor = &inspection["executor"];
     if program_counter(current).as_deref() != Some("reconciliation_required")
@@ -153,14 +168,14 @@ pub fn archive_indeterminate(
         return Err("AG did not confirm this indeterminate attempt".into());
     }
 
-    require_checkpoint(source)?;
     let disposition = target.join("disposition.json");
     let mut evidence = json!({
         "outcome": ARCHIVED, "operator_uid": rustix::process::geteuid().as_raw(),
         "at_unix_ms": now, "unit": config.enrollment.unit, "episode": active,
         "reason": reason, "observed_unit_state": observed_unit_state, "inspection": inspection,
     });
-    if disposition.try_exists().map_err(io)? {
+    let resuming = disposition.try_exists().map_err(io)?;
+    if resuming {
         let prior: Value = serde_json::from_slice(&fs::read(&disposition).map_err(io)?)
             .map_err(|e| e.to_string())?;
         evidence["at_unix_ms"] = json!(
@@ -172,30 +187,23 @@ pub fn archive_indeterminate(
             return Err("archive differs from original evidence or attestation".into());
         }
     } else {
-        if moved {
-            return Err("missing disposition for archived campaign".into());
-        }
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&target)
-            .map_err(io)?;
         write_atomic(&disposition, evidence.to_string().as_bytes())?;
-    }
-    if !moved {
-        move_campaign(database, &target)?;
     }
     let detail =
         json!({"archive": target, "outcome": ARCHIVED, "attempt": attempt, "campaign": campaign});
-    store.event(now, "campaign_archived", Some(active), detail.clone())?;
-    store.event(
-        now,
-        "episode_closed",
-        Some(active),
-        json!({
-            "outcome": ARCHIVED, "detail": detail, "record": active,
-        }),
-    )?;
+    for (name, event) in [
+        ("campaign_archived", detail.clone()),
+        (
+            "episode_closed",
+            json!({
+                "outcome": ARCHIVED, "detail": detail, "record": active,
+            }),
+        ),
+    ] {
+        if !resuming || !store.has_archive_event(active, name, &event)? {
+            store.event(now, name, Some(active), event)?;
+        }
+    }
     state.close(ARCHIVED, now);
     store.save(&state)?;
     publish_attempt(config, now, false);

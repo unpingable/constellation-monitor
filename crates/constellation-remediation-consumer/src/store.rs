@@ -483,6 +483,37 @@ impl Store {
         write_last_pass(&self.dir, record)
     }
 
+    /// A crash may separate a synced archive event from the atomic state
+    /// replacement. Check retained journal generations only on such a retry.
+    pub(crate) fn has_archive_event(
+        &self,
+        episode: &Episode,
+        event: &str,
+        detail: &Value,
+    ) -> Result<bool, String> {
+        use std::io::{BufRead as _, BufReader};
+        let (sealed, _) = sealed_segments(&self.dir)?;
+        let paths =
+            std::iter::once(self.dir.join(LIVE_JOURNAL)).chain(sealed.into_iter().map(|(_, p)| p));
+        for path in paths {
+            let file = File::open(path).map_err(|e| e.to_string())?;
+            for line in BufReader::new(file).lines() {
+                let line = line.map_err(|e| e.to_string())?;
+                if line.contains(&episode.campaign) && line.contains(event) {
+                    let row: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+                    if row["campaign"] == episode.campaign
+                        && row["episode"] == episode.episode
+                        && row["event"] == event
+                        && row["detail"] == *detail
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn used(&self) -> Result<u64, String> {
         Ok(self
             .journal
