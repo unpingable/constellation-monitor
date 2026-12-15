@@ -48,7 +48,8 @@ impl Retry {
 }
 
 pub(crate) fn unresolved(outcome: &str, network: bool) -> bool {
-    outcome != "accepted" && !(outcome == "refused" && !network)
+    // A refusal is expected, not unresolved, while network delivery is disabled.
+    outcome != "accepted" && (outcome != "refused" || network)
 }
 
 #[cfg(test)]
