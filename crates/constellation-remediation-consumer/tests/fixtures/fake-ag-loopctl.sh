@@ -84,7 +84,7 @@ case "$cmd" in
     # Model AG's commit boundary only. The AG suite exercises the real
     # campaign, executor evidence, writer fences and interrupted renames.
     python3 - "$dir" "$db" "$request" "$ATT" "$ISS" <<'PY'
-import json, os, pathlib, sys
+import hashlib, json, os, pathlib, sys
 control, db = map(pathlib.Path, sys.argv[1:3])
 request = json.loads(sys.argv[3])
 attempt, issuance = sys.argv[4:]
@@ -101,11 +101,27 @@ if (control/"dispatch_outcome").read_text().strip() != "indeterminate" or read("
 key = dict(campaign=read("campaign"), occurrence=read("occurrence"))
 if any(request[k] != v for k,v in dict(**key,attempt=attempt,issuance=issuance).items()):
     sys.exit("wrong attempt")
-dispatch = dict(authorized=dict(issuance=dict(key=key)),custody=dict(issuance=issuance, attempt=attempt))
-snapshot = dict(state=dict(reconciliation_required=dict(dispatch=dispatch)))
-executor = dict(outcome="indeterminate",attempt=attempt,receipt=request["work"])
+marker = "sha256:" + "4"*64
+dispatch = dict(authorized=dict(issuance=dict(key=key)),custody=dict(issuance=issuance, attempt=attempt, executor_marker=marker))
+first = dict(issuance=issuance, attempt=attempt, reconciliation="sha256:" + "5"*64,
+             evidence="sha256:" + "6"*64)
+snapshot = dict(state=dict(reconciliation_required=dict(dispatch=dispatch, indeterminate=first)))
+receipt = dict(schema="ag.effect.docket-custodied-execution-receipt/v1", attempt=attempt, executor_marker=marker,
+               work=request["work"], outcome=dict(status="indeterminate", envelope=dict(code="backend_outcome_unknown")))
+digest = lambda body: "sha256:" + hashlib.sha256(json.dumps(body,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+executor = dict(outcome="indeterminate",attempt=attempt,marker=marker,receipt=digest(receipt))
+inspection = dict(current=snapshot, executor=executor, executor_receipt=receipt)
+if (control/"missing_first").exists():
+    del first["evidence"]
+if (control/"missing_receipt").exists():
+    del inspection["executor_receipt"]
+if (control/"wrong_marker").exists():
+    receipt["executor_marker"] = attempt
+    executor["receipt"] = digest(receipt)
+if (control/"wrong_digest").exists():
+    executor["receipt"] = attempt
 evidence = dict(request=request, archive=str(target), operator_uid=os.geteuid(), at_unix_ms=123,
-                inspection=dict(current=snapshot, executor=executor))
+                inspection=inspection)
 target.mkdir(parents=True, exist_ok=True)
 path = target/"ag-disposition.json"
 if path.exists() and json.loads(path.read_text()) != evidence:

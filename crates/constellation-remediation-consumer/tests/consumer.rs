@@ -2134,7 +2134,24 @@ fn archive_fixture() -> (Harness, Value) {
 }
 
 #[test]
-fn archive_indeterminate_keeps_unknown_and_attestation_without_settlement() {
+fn archive_indeterminate_requires_both_unknowns_for_the_same_attempt() {
+    for fault in [
+        "missing_first",
+        "missing_receipt",
+        "wrong_marker",
+        "wrong_digest",
+    ] {
+        let (h, active) = archive_fixture();
+        h.control(fault, "yes");
+        assert!(archive(&h, &active).is_err(), "{fault}");
+        assert_eq!(h.state()["active"], active);
+        assert_eq!(states(&status(&h))[5], "ABSENT");
+        assert!(h.events("episode_closed").is_empty());
+    }
+}
+
+#[test]
+fn archive_indeterminate_keeps_both_unknowns_and_attestation_without_settlement() {
     let (h, active) = archive_fixture();
     let result = archive(&h, &active).unwrap();
     let archive = std::path::Path::new(result["archive"].as_str().unwrap());
@@ -2152,6 +2169,19 @@ fn archive_indeterminate_keeps_unknown_and_attestation_without_settlement() {
         rustix::process::geteuid().as_raw()
     );
     assert_eq!(evidence["episode"], active);
+    let ag: Value =
+        serde_json::from_slice(&fs::read(archive.join("ag-disposition.json")).unwrap()).unwrap();
+    let inspection = &evidence["inspection"];
+    assert_eq!(inspection, &ag["inspection"]);
+    let first = &inspection["current"]["state"]["reconciliation_required"]["indeterminate"];
+    assert_eq!(first["attempt"], active["attempt"]);
+    assert_eq!(first["evidence"], format!("sha256:{}", "6".repeat(64)));
+    assert!(inspection["executor"]["receipt"].is_string());
+    assert_ne!(first["evidence"], inspection["executor"]["receipt"]);
+    assert_eq!(
+        inspection["executor_receipt"]["outcome"]["status"],
+        "indeterminate"
+    );
     assert_eq!(
         evidence["inspection"]["executor"]["outcome"],
         "indeterminate"

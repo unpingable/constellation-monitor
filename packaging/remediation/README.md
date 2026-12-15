@@ -283,12 +283,12 @@ page at window expiry.
 
 Use this only when the enrolled unit's previous Start cannot be settled.
 Let normal recovery run first. A retained success or failure can still
-settle through Docket. Archive requires AG and Docket to
-identify the same terminal **indeterminate** receipt as the executor.
-Docket can retain an earlier transport failure even after the executor
-records a terminal unknown. Different evidence digests block this command.
-Keep the episode open and preserve both records for investigation in that
-case. Observing the unit today cannot establish whether that Start took effect.
+settle through Docket. AG and Docket must agree on the first indeterminate
+record and Docket must still show no settlement. The executor must hold a
+terminal **indeterminate** receipt for the same attempt and marker. The
+digests can differ when Docket recorded a transport failure before the
+executor recovered its reservation. Observing the unit today cannot
+establish whether that Start took effect.
 
 1. As root, read `constellation-remediation-consumer --config
    /etc/constellation-remediation/consumer.toml --status`. Find the
@@ -330,9 +330,15 @@ executor stores in place.
   retiring the checkpointed database and its intervention sidecars.
 - The archived database retains `reconciliation_required`. There is no new
   settlement, non-occurrence, retry or completion.
-- The consumer's `disposition.json` preserves the episode and inspection.
-  The consumer writes it and closes the episode only after AG confirms the
-  exact archive and request.
+- The consumer's `disposition.json` preserves the episode, testimony and
+  inspection. The consumer writes it and closes the episode only after AG
+  confirms the exact archive and request.
+
+Both dispositions keep the first unknown under
+`inspection.current.state.reconciliation_required.indeterminate` with its
+`evidence` and `reconciliation` digests. They also keep the full terminal
+receipt under `inspection.executor_receipt` and its SHA-256 digest under
+`inspection.executor.receipt`. Preserve both even when the digests differ.
 
 If interrupted before closure, repeat the identical consumer command.
 AG checks each file in both locations and finishes incomplete moves. The

@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::store::sync_dir;
+use sha2::{Digest as _, Sha256};
 use std::os::unix::fs::DirBuilderExt as _;
 
 const ARCHIVED: &str = "archived_indeterminate";
@@ -69,6 +70,32 @@ pub(super) fn move_campaign(database: &Path, target: &Path) -> Result<Vec<String
     sync_dir(target)?;
     sync_dir(parent)?;
     Ok(files)
+}
+
+// The first Docket evidence may describe transport loss. Bind the two
+// records by custody and verify the receipt against its own digest.
+fn confirms_unknowns(active: &Episode, inspection: &Value) -> bool {
+    let current = &inspection["current"];
+    let pending = &current["state"]["reconciliation_required"];
+    let custody = &pending["dispatch"]["custody"];
+    let first = &pending["indeterminate"];
+    let executor = &inspection["executor"];
+    let receipt = &inspection["executor_receipt"];
+    program_counter(current).as_deref() == Some("reconciliation_required")
+        && matches_reconciliation(active, "reconciliation_required", current)
+        && first["issuance"] == custody["issuance"]
+        && first["attempt"] == custody["attempt"]
+        && first["evidence"].as_str().is_some_and(is_digest)
+        && first["reconciliation"].as_str().is_some_and(is_digest)
+        && custody["executor_marker"].as_str().is_some_and(is_digest)
+        && executor["marker"] == custody["executor_marker"]
+        && executor["attempt"] == custody["attempt"]
+        && executor["outcome"] == "indeterminate"
+        && receipt["attempt"] == executor["attempt"]
+        && receipt["executor_marker"] == executor["marker"]
+        && receipt["work"] == active.work
+        && receipt["outcome"]["status"] == "indeterminate"
+        && executor["receipt"] == format!("sha256:{:x}", Sha256::digest(jcs(receipt)))
 }
 
 /// Administrative close under the normal pass lock. The CLI requires root.
@@ -157,14 +184,7 @@ pub fn archive_indeterminate(
         return Err("AG did not archive this exact campaign and attestation".into());
     }
     let inspection = &ag["inspection"];
-    let current = &inspection["current"];
-    let executor = &inspection["executor"];
-    if program_counter(current).as_deref() != Some("reconciliation_required")
-        || !matches_reconciliation(active, "reconciliation_required", current)
-        || executor["attempt"] != attempt
-        || executor["outcome"] != "indeterminate"
-        || !executor["receipt"].as_str().is_some_and(is_digest)
-    {
+    if !confirms_unknowns(active, inspection) {
         return Err("AG did not confirm this indeterminate attempt".into());
     }
 
