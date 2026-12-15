@@ -394,6 +394,9 @@ def acquire(spec, directory, now, replay):
             return {"source": label, "quality": "FUTURE", "read_at": iso(now), **observation(UNKNOWN, None)}
         options = spec.get("options", {})
         answer = ADAPTERS[name](options, text, stamp, now, replay)
+        if answer["state"] == UNKNOWN and not answer["at"]:
+            return {"source": label, "quality": "UNAVAILABLE", "read_at": iso(now),
+                    "captured_at": iso(captured), "source_age_seconds": age, **answer}
         if name in {"capacity-json", "lease-jsonl"} and answer["at"]:
             # An old successful sample cannot be renewed by reading the file again.
             age = max(age, (now - clock(answer["at"])).total_seconds())
@@ -520,6 +523,7 @@ def check(manifest, configuration, directory, now, replay, *, acquire_sources=Tr
         spec = configuration["concerns"][declaration["id"]]
         if not spec["sources"]:
             raise ValueError("each work concern requires at least one source")
+        configuration_error = None
         for name, source in spec["sources"].items():
             if (source["format"] not in ADAPTERS or not isinstance(source["path"], str)
                     or not source["path"] or not isinstance(source.get("options", {}), dict)):
@@ -528,10 +532,24 @@ def check(manifest, configuration, directory, now, replay, *, acquire_sources=Tr
                 raise ValueError(f"unknown work record name {name}")
             if (name == "board" and source["format"] == "ready-tsv"
                     and {"completion", "handback"}.intersection(spec["sources"])
-                    and source.get("source_max_age_seconds", 300) < spec.get("board_grace_seconds", 900)):
-                raise ValueError("READY source lifetime must cover board_grace_seconds")
+                    and source.get("source_max_age_seconds", 300) <= spec.get("board_grace_seconds", 900)):
+                configuration_error = (
+                    "invalid configuration: READY source lifetime must exceed board_grace_seconds "
+                    "to leave a positive disagreement window; increase source_max_age_seconds or "
+                    "reduce board_grace_seconds"
+                )
             if source["format"] in {"mapped-json", "record-json"} and source["options"]["axis"] != name:
                 raise ValueError(f"source axis does not match {name}")
+        if configuration_error:
+            outcome = {"axes": {}, "records": {}, "findings": [
+                {"kind": "OBSERVATION_STALE", "evidence": []},
+            ]}
+            rows.append({**declaration, "observation": {
+                "observation_present": True, "local_state": UNKNOWN, "domain_state": UNKNOWN,
+                "observed_at": iso(now), "valid_for_seconds": 0, "reason": configuration_error,
+                "facts": outcome,
+            }})
+            continue
         if not acquire_sources:
             rows.append(declaration)
             continue
@@ -541,6 +559,20 @@ def check(manifest, configuration, directory, now, replay, *, acquire_sources=Tr
                        for item in outcome["records"].values())
         expiries = [clock(item["source_expires_at"]) for item in outcome["records"].values()
                     if item.get("source_expires_at")]
+        publication_expiry = now + timedelta(seconds=validity)
+        finding_expiries = {}
+        for finding in FINDINGS:
+            inputs = FINDING_INPUTS.get(finding, ())
+            if inputs and not any(key in spec["sources"] for key in inputs):
+                continue
+            selected = expiries if finding == "OBSERVATION_STALE" else [
+                clock(row["source_expires_at"])
+                for key in inputs
+                if (row := outcome["axes"].get(key, outcome["records"].get(key, {})))
+                and row.get("source_expires_at")
+            ]
+            finding_expiries[finding.lower()] = iso(min([publication_expiry, *selected]))
+        outcome["finding_expires_at"] = finding_expiries
         remaining = max(0, min([validity, *(int((expiry - now).total_seconds()) for expiry in expiries)]))
         local = "FINDING" if findings else ("OBSERVED" if observed and remaining else UNKNOWN)
         rows.append({**declaration, "observation": {
@@ -584,7 +616,10 @@ def prometheus(document, now):
             current = all((row := output["axes"].get(key, output["records"].get(key, {})))
                           and row["quality"] == "CURRENT" and row["state"] != UNKNOWN for key in inputs)
             value = 1 if finding in issues else (0 if current else 3)
-            yield f'constellation_work_record_state{{{labels},finding="{finding.lower()}"}} {value}'
+            name = finding.lower()
+            finding_fresh_until = clock(output.get("finding_expires_at", {}).get(name, iso(fresh_until)))
+            yield f'constellation_work_record_fresh_until_seconds{{{labels},finding="{name}"}} {int(finding_fresh_until.timestamp())}'
+            yield f'constellation_work_record_state{{{labels},finding="{name}"}} {value}'
         store = output["records"].get("storage", {})
         for field in ("free_bytes", "used_percent", "free_bytes_per_second", "days_to_full"):
             value = store.get(field)
@@ -606,13 +641,13 @@ def rules(document, configuration):
         concern = item["id"]
         select = f'site="{site}",job="{job}",instance="{instance}",project="{project}",concern="{concern}"'
         timestamp = f"constellation_work_records_timestamp_seconds{{{select}}}"
-        fresh_until = f"constellation_work_records_fresh_until_seconds{{{select}}}"
         for finding in FINDINGS:
             inputs = FINDING_INPUTS.get(finding, ())
             if inputs and not any(key in configuration["concerns"][concern]["sources"] for key in inputs):
                 continue
             name = finding.lower()
             state = f'constellation_work_record_state{{{select},finding="{name}"}}'
+            fresh_until = f'max without(finding) (constellation_work_record_fresh_until_seconds{{{select},finding="{name}"}})'
             elapsed = f"time() - {timestamp}"
             timely = f"(({elapsed} >= 0) and ({elapsed} < {age}) and (time() < {fresh_until}))"
             fallback = 1 if finding == "OBSERVATION_STALE" else 3

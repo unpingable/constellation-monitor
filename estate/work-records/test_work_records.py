@@ -69,9 +69,15 @@ def test_board_disagreement_requires_compatible_current_sources(tmp_path):
         'completion': {'format': 'record-json', 'path': completion.name,
                        'options': {'axis': 'completion', 'subject': 'demo'}},
     }
-    with pytest.raises(ValueError, match='READY source lifetime.*board_grace_seconds'):
-        monitor.check(work_manifest(), work_configuration(sources), tmp_path, NOW, True,
-                      acquire_sources=False)
+    for incompatible_lifetime in (300, 900):
+        sources['board']['source_max_age_seconds'] = incompatible_lifetime
+        refused = monitor.check(work_manifest(), work_configuration(sources), tmp_path, NOW, True,
+                                acquire_sources=False)
+        observation = refused['concerns'][0]['observation']
+        assert observation['local_state'] == 'UNKNOWN'
+        assert observation['valid_for_seconds'] == 0
+        assert 'READY source lifetime must exceed board_grace_seconds' in observation['reason']
+        assert 'source_max_age_seconds' in observation['reason']
 
     sources['board']['source_max_age_seconds'] = 1800
     spec = work_configuration(sources)['concerns']['test']
@@ -89,6 +95,49 @@ def test_board_disagreement_requires_compatible_current_sources(tmp_path):
     board.write_text('work\tCOMPLETED\ta\tb\tc\td\te\n')
     os.utime(board, (NOW.timestamp(), NOW.timestamp()))
     assert not kinds(monitor.facts(spec, tmp_path, NOW, True))
+
+
+def test_incompatible_ready_concern_does_not_abort_other_concerns(tmp_path):
+    board = tmp_path / 'ready.tsv'
+    board.write_text('work\tRUNNING\ta\tb\tc\td\te\n')
+    completion = tmp_path / 'completion.json'
+    completion.write_text(json.dumps({'at': monitor.iso(NOW), 'subject': 'demo', 'state': 'COMPLETED'}))
+    capacity = tmp_path / 'capacity.json'
+    capacity.write_text(json.dumps({'samples': [{
+        'at': monitor.iso(NOW), 'free_bytes': 100 * 2**30, 'total_bytes': 1000 * 2**30,
+    }]}))
+    manifest = work_manifest()
+    manifest['concerns'].append({
+        'id': 'healthy', 'question': 'work.records.concordance/v1', 'profile': 'work.records/v1',
+        'required': True, 'description': 'A concern with compatible sources.',
+    })
+    configuration = work_configuration({
+        'board': {'format': 'ready-tsv', 'path': board.name, 'source_max_age_seconds': 900,
+                  'options': {'row': 'work'}},
+        'completion': {'format': 'record-json', 'path': completion.name,
+                       'options': {'axis': 'completion', 'subject': 'demo'}},
+    })
+    configuration['concerns']['healthy'] = {'sources': {'storage': {
+        'format': 'capacity-json', 'path': capacity.name,
+        'options': {'min_free_gib': 60, 'max_used_percent': 95},
+    }}}
+
+    document = monitor.check(manifest, configuration, tmp_path, NOW, True)
+    observations = {row['id']: row['observation'] for row in document['concerns']}
+    assert observations['test']['local_state'] == 'UNKNOWN'
+    assert observations['test']['valid_for_seconds'] == 0
+    assert 'increase source_max_age_seconds or reduce board_grace_seconds' in observations['test']['reason']
+    assert observations['healthy']['local_state'] == 'OBSERVED'
+    assert observations['healthy']['facts']['records']['storage']['state'] == 'ADEQUATE'
+
+    metrics = '\n'.join(monitor.prometheus(document, NOW))
+    assert 'concern="test",finding="observation_stale"} 1' in metrics
+    assert 'concern="healthy",finding="observation_stale"} 0' in metrics
+    assert 'concern="healthy",finding="storage_headroom"} 0' in metrics
+    group, = monitor.rules(document, configuration)['groups']
+    assert {rule['annotations']['summary'].split(' ', 1)[0] for rule in group['rules']} == {
+        'demo/test', 'demo/healthy',
+    }
 
 
 def test_wait_and_owned_refusal_depend_on_exact_binding():
@@ -144,6 +193,50 @@ def test_missing_telemetry_holds_an_existing_failure():
     assert 'finding="identity_mismatch"' not in lines
 
 
+def test_stale_unrelated_source_does_not_suppress_fresh_storage_failure(tmp_path):
+    board = tmp_path / 'ready.tsv'
+    board.write_text('work\tRUNNING\ta\tb\tc\td\te\n')
+    board_at = NOW - timedelta(seconds=629)
+    os.utime(board, (board_at.timestamp(), board_at.timestamp()))
+    capacity = tmp_path / 'capacity.json'
+    capacity.write_text(json.dumps({'samples': [{
+        'at': monitor.iso(NOW), 'free_bytes': 54 * 2**30, 'total_bytes': 1800 * 2**30,
+    }]}))
+    configuration = work_configuration({
+        'board': {'format': 'ready-tsv', 'path': board.name, 'source_max_age_seconds': 600,
+                  'options': {'row': 'work'}},
+        'storage': {'format': 'capacity-json', 'path': capacity.name,
+                    'options': {'min_free_gib': 60, 'max_used_percent': 95}},
+    })
+    document = monitor.check(work_manifest(), configuration, tmp_path, NOW, True)
+    observation = document['concerns'][0]['observation']
+    records = observation['facts']['records']
+    assert records['board']['quality'] == 'STALE'
+    assert records['storage']['quality'] == 'CURRENT'
+    assert records['storage']['state'] == 'LOW'
+    assert observation['valid_for_seconds'] == 0
+    metrics = '\n'.join(monitor.prometheus(document, NOW))
+    assert 'finding="observation_stale"} 1' in metrics
+    assert 'finding="storage_headroom"} 1' in metrics
+
+    scrape_at = NOW - timedelta(seconds=30)
+    scrape_labels = 'site="example",job="node",instance="shared:9100",'
+    corpus = '\n'.join(
+        f'{line.replace("{", "{" + scrape_labels, 1)} {int(scrape_at.timestamp() * 1000)}'
+        for line in monitor.prometheus(document, NOW)
+    ) + '\n'
+    group, = monitor.rules(document, configuration)['groups']
+    rules = {rule['annotations']['summary'].split(' ', 1)[1].replace(' ', '_'): rule
+             for rule in group['rules']}
+    with promql_engine(tmp_path) as url:
+        status, _ = engine_request(url + '/api/v1/import/prometheus', corpus.encode())
+        assert status == 204
+        status, _ = engine_request(url + '/internal/force_flush', b'')
+        assert status == 200
+        assert_engine_result(engine_query(url, rules['storage_headroom']['expr'], NOW), 1)
+        assert_engine_result(engine_query(url, rules['observation_stale']['expr'], NOW), 1)
+
+
 def test_receipt_without_observation_and_single_storage_sample():
     receipt = {'at': monitor.iso(NOW), 'event': 'launched', 'lease': 'test'}
     assert monitor.lease({'lease': 'test'}, json.dumps(receipt), NOW, NOW, True)['state'] == 'UNKNOWN'
@@ -181,6 +274,39 @@ def test_ready_source_clock_controls_staleness_and_recovery(tmp_path):
     assert recovered['quality'] == 'CURRENT'
     assert recovered['state'] == 'COMPLETED'
     assert not kinds(monitor.evaluate({}, {'board': recovered}, NOW))
+
+
+def test_absent_ready_row_is_unknown_and_rule_does_not_clear(tmp_path):
+    board = tmp_path / 'ready.tsv'
+    board.write_text('other\tRUNNING\ta\tb\tc\td\te\n')
+    os.utime(board, (NOW.timestamp(), NOW.timestamp()))
+    configuration = work_configuration({'board': {
+        'format': 'ready-tsv', 'path': board.name, 'source_max_age_seconds': 600,
+        'options': {'row': 'work'},
+    }})
+    document = monitor.check(work_manifest(), configuration, tmp_path, NOW, True)
+    record = document['concerns'][0]['observation']['facts']['records']['board']
+    assert record['quality'] == 'UNAVAILABLE'
+    assert record['state'] == 'UNKNOWN'
+    assert record['at'] is None
+    metrics = '\n'.join(monitor.prometheus(document, NOW))
+    assert 'finding="observation_stale"} 1' in metrics
+
+    scrape_at = NOW - timedelta(seconds=30)
+    scrape_labels = 'site="example",job="node",instance="shared:9100",'
+    corpus = '\n'.join(
+        f'{line.replace("{", "{" + scrape_labels, 1)} {int(scrape_at.timestamp() * 1000)}'
+        for line in monitor.prometheus(document, NOW)
+    ) + '\n'
+    group, = monitor.rules(document, configuration)['groups']
+    rules = {rule['annotations']['summary'].split(' ', 1)[1].replace(' ', '_'): rule
+             for rule in group['rules']}
+    with promql_engine(tmp_path) as url:
+        status, _ = engine_request(url + '/api/v1/import/prometheus', corpus.encode())
+        assert status == 204
+        status, _ = engine_request(url + '/internal/force_flush', b'')
+        assert status == 200
+        assert_engine_result(engine_query(url, rules['observation_stale']['expr'], NOW), 1)
 
 
 def test_ready_publication_and_rules_expire_at_source_deadline(tmp_path):
@@ -274,16 +400,21 @@ def engine_labels(site):
     return f'job="node",instance="shared:9100",project="demo",concern="test",site="{site}"'
 
 
-def engine_samples(site, consumer, observation_stale, producer_at):
+def engine_samples(site, consumer, observation_stale, producer_at, collector_live=True):
     labels = engine_labels(site)
     scrape_stamp = int((NOW - timedelta(seconds=30)).timestamp() * 1000)
     fresh_until = int((NOW + timedelta(seconds=180)).timestamp())
-    return '\n'.join([
-        f'constellation_work_records_timestamp_seconds{{{labels}}} {int(producer_at.timestamp())} {scrape_stamp}',
+    samples = [
+        f'currentness_vector_collector_live{{{labels}}} {int(collector_live)} {scrape_stamp}',
         f'constellation_work_records_fresh_until_seconds{{{labels}}} {fresh_until} {scrape_stamp}',
+        f'constellation_work_record_fresh_until_seconds{{{labels},finding="consumer_refused"}} {fresh_until} {scrape_stamp}',
+        f'constellation_work_record_fresh_until_seconds{{{labels},finding="observation_stale"}} {fresh_until} {scrape_stamp}',
         f'constellation_work_record_state{{{labels},finding="consumer_refused"}} {consumer} {scrape_stamp}',
         f'constellation_work_record_state{{{labels},finding="observation_stale"}} {observation_stale} {scrape_stamp}',
-    ])
+    ]
+    if producer_at is not None:
+        samples.insert(1, f'constellation_work_records_timestamp_seconds{{{labels}}} {int(producer_at.timestamp())} {scrape_stamp}')
+    return '\n'.join(samples)
 
 
 def engine_query(url, expression, at):
@@ -315,21 +446,28 @@ def test_rule_group_evaluates_all_currentness_vectors_at_fixed_time(tmp_path):
         'collector-dead': (None, None),
     }
     assert {case['id'] for case in CURRENTNESS_VECTORS['cases']} == set(general_expected)
+    finding_inputs = {
+        'fresh-accepted-ok': (0, 0),
+        'fresh-accepted-failing': (1, 0),
+        'live-collector-old-source': (0, 0),
+        'fresh-scrape-no-source-clock': (0, 0),
+        'future-source-clock': (0, 0),
+        'binding-refused-raw-active': (3, 1),
+        'contradictory-fresh': (3, 1),
+        'collector-dead': (0, 0),
+    }
     samples = []
     inputs = {}
     expected = {}
     for case_number, case in enumerate(CURRENTNESS_VECTORS['cases']):
         source = case['in']
         age = source['source_age_s']
-        producer_at = NOW - timedelta(seconds=age or 0)
-        usable = (source['accepted'] is True and source['contradiction'] is None
-                  and source['refusal'] is None and age is not None
-                  and 0 <= age <= source['max_age_s'])
-        consumer = ({'ok': 0, 'failing': 1}[source['judgment']] if usable else 3)
-        observation_stale = 0 if usable else 1
+        producer_at = None if age is None else NOW - timedelta(seconds=age)
+        consumer, observation_stale = finding_inputs[case['id']]
+        collector_live = source['collector_live']
         site = f'case-{case_number}'
-        samples.append(engine_samples(site, consumer, observation_stale, producer_at))
-        inputs[site] = (producer_at, consumer, observation_stale)
+        samples.append(engine_samples(site, consumer, observation_stale, producer_at, collector_live))
+        inputs[site] = (producer_at, consumer, observation_stale, collector_live)
         expected[site] = general_expected[case['id']]
 
     for number, vector in enumerate(CURRENTNESS_VECTORS['sites']['vector']):
@@ -340,7 +478,7 @@ def test_rule_group_evaluates_all_currentness_vectors_at_fixed_time(tmp_path):
             observation_stale = 0 if source['fresh'] else 1
             producer_at = NOW - timedelta(seconds=30 if source['fresh'] else 3600)
             samples.append(engine_samples(site, consumer, observation_stale, producer_at))
-            inputs[site] = (producer_at, consumer, observation_stale)
+            inputs[site] = (producer_at, consumer, observation_stale, True)
             expected[site] = {
                 'clear': (None, None), 'stale': (3, 1), 'failing': (1, None),
             }[vector['expect'][key]]
@@ -352,11 +490,17 @@ def test_rule_group_evaluates_all_currentness_vectors_at_fixed_time(tmp_path):
         assert status == 204
         status, _ = engine_request(url + '/internal/force_flush', b'')
         assert status == 200
-        for site, (producer_at, consumer, observation_stale) in inputs.items():
+        for site, (producer_at, consumer, observation_stale, collector_live) in inputs.items():
             labels = engine_labels(site)
             raw_inputs = (
-                (f'constellation_work_records_timestamp_seconds{{{labels}}}', int(producer_at.timestamp())),
+                (f'currentness_vector_collector_live{{{labels}}}', int(collector_live)),
+                (f'constellation_work_records_timestamp_seconds{{{labels}}}',
+                 None if producer_at is None else int(producer_at.timestamp())),
                 (f'constellation_work_records_fresh_until_seconds{{{labels}}}', int((NOW + timedelta(seconds=180)).timestamp())),
+                (f'constellation_work_record_fresh_until_seconds{{{labels},finding="consumer_refused"}}',
+                 int((NOW + timedelta(seconds=180)).timestamp())),
+                (f'constellation_work_record_fresh_until_seconds{{{labels},finding="observation_stale"}}',
+                 int((NOW + timedelta(seconds=180)).timestamp())),
                 (f'constellation_work_record_state{{{labels},finding="consumer_refused"}}', consumer),
                 (f'constellation_work_record_state{{{labels},finding="observation_stale"}}', observation_stale),
             )
