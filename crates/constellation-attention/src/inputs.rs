@@ -1146,7 +1146,8 @@ fn nightshift(context: &Context<'_>, input: &NightshiftInput, read: &mut InputsR
         error: None,
         identity: Value::Null,
     };
-    let newest = match newest_closed_cycle_at(&input.store_path, context.now) {
+    let now_ns = i128::from(context.now_ms) * 1_000_000;
+    let newest = match newest_closed_cycle_at(&input.store_path, now_ns) {
         Ok(newest) => newest,
         Err(error) => {
             if input.require_cycle_support {
@@ -1158,7 +1159,7 @@ fn nightshift(context: &Context<'_>, input: &NightshiftInput, read: &mut InputsR
             return;
         }
     };
-    let Some((cycle_id, closed_at)) = newest else {
+    let Some(cycle) = newest else {
         if input.require_cycle_support {
             report.fault(
                 "unreadable",
@@ -1186,15 +1187,14 @@ fn nightshift(context: &Context<'_>, input: &NightshiftInput, read: &mut InputsR
         );
         return;
     };
-    let identity = json!({"cycle_id": cycle_id, "closed_at": format_seconds(closed_at)});
+    let identity = json!({"cycle_id": cycle.id, "closed_at": cycle.updated_at});
     report.status = InputStatus::Ok;
     report.identity = identity.clone();
     if input.require_cycle_support {
         match crate::nightshift_support::read_selected(
             &input.store_path,
-            &cycle_id,
-            closed_at,
-            context.now,
+            &cycle.id,
+            &cycle.updated_at,
         ) {
             Ok(selected) => {
                 report.identity = selected.identity;
@@ -1218,7 +1218,9 @@ fn nightshift(context: &Context<'_>, input: &NightshiftInput, read: &mut InputsR
     }
     read.reports.push(report);
     if let Some(rule) = context.enabled("nightshift-recurrence-missing") {
-        let age = context.now - closed_at;
+        let age_ns = now_ns - cycle.instant.unix_timestamp_nanos();
+        let age = format!("{}.{:09}", age_ns / 1_000_000_000, age_ns % 1_000_000_000);
+        let age = age.trim_end_matches('0').trim_end_matches('.');
         push(
             context,
             read,
@@ -1226,7 +1228,7 @@ fn nightshift(context: &Context<'_>, input: &NightshiftInput, read: &mut InputsR
             "nightshift",
             Some(&input.label),
             &input.label,
-            if age > rule.threshold_seconds {
+            if age_ns > i128::from(rule.threshold_seconds) * 1_000_000_000 {
                 Observation::Present
             } else {
                 Observation::Clear
@@ -1263,10 +1265,17 @@ fn apply_local_filesystem_boot(
 
 /// The newest closed cycle (id, `updated_at` seconds), read-only.
 pub fn newest_closed_cycle(path: &Path) -> Result<Option<(String, i64)>, String> {
-    newest_closed_cycle_at(path, i64::MAX)
+    Ok(newest_closed_cycle_at(path, i128::MAX)?
+        .map(|cycle| (cycle.id, cycle.instant.unix_timestamp())))
 }
 
-fn newest_closed_cycle_at(path: &Path, now: i64) -> Result<Option<(String, i64)>, String> {
+struct ClosedCycle {
+    id: String,
+    updated_at: String,
+    instant: time::OffsetDateTime,
+}
+
+fn newest_closed_cycle_at(path: &Path, now_ns: i128) -> Result<Option<ClosedCycle>, String> {
     if !path.is_file() {
         return Err(format!("{} is not a readable file", path.display()));
     }
@@ -1284,7 +1293,7 @@ fn newest_closed_cycle_at(path: &Path, now: i64) -> Result<Option<(String, i64)>
     let mut statement = connection
         .prepare(
             "SELECT cycle_id, updated_at FROM canonical_observation_cycles \
-             WHERE status = 'closed' ORDER BY updated_at DESC",
+             WHERE status = 'closed'",
         )
         .map_err(|error| format!("cannot query canonical_observation_cycles: {error}"))?;
     let rows = statement
@@ -1292,21 +1301,35 @@ fn newest_closed_cycle_at(path: &Path, now: i64) -> Result<Option<(String, i64)>
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })
         .map_err(|error| format!("cannot query canonical_observation_cycles: {error}"))?;
-    let mut newest: Option<(String, i64)> = None;
-    // Apply the existing candidate limit after excluding closes invisible to this pass.
-    let mut remaining = 16;
+    // Offsets and variable fractions make a textual top-N unsafe. Stream the
+    // metadata, retaining only the best eligible row, regardless of support.
+    let mut newest: Option<ClosedCycle> = None;
     for row in rows {
         let (cycle_id, updated_at) = row.map_err(|error| error.to_string())?;
-        let seconds = rfc3339_seconds(&updated_at)?;
-        if seconds > now {
+        let instant = parse_rfc3339(&updated_at)?;
+        // The time parser silently truncates fractions beyond nanoseconds.
+        if updated_at
+            .split_once('.')
+            .is_some_and(|(_, fraction)| fraction.as_bytes().get(9).is_some_and(u8::is_ascii_digit))
+        {
+            return Err(format!(
+                "RFC3339 timestamp for {cycle_id} exceeds nanosecond precision"
+            ));
+        }
+        if instant.unix_timestamp_nanos() > now_ns {
             continue;
         }
-        if newest.as_ref().is_none_or(|(_, best)| *best < seconds) {
-            newest = Some((cycle_id, seconds));
-        }
-        remaining -= 1;
-        if remaining == 0 {
-            break;
+        // Equal instants have the same recurrence age. The unique cycle ID
+        // makes the choice stable without preferring a successful judgment.
+        if newest
+            .as_ref()
+            .is_none_or(|best| (instant, &cycle_id) > (best.instant, &best.id))
+        {
+            newest = Some(ClosedCycle {
+                id: cycle_id,
+                updated_at,
+                instant,
+            });
         }
     }
     Ok(newest)

@@ -1189,9 +1189,11 @@ These are operator acceptance items.
   `service-down`.
 - `run_bounded` kills only the direct child on timeout; reader threads then
   wait for any grandchild that still holds the pipes.
-- Nightshift: the newest closed cycle is taken across the whole store, so
-  one healthy recurrence family hides a missing one, and a future
-  `updated_at` (clock skew) gives a negative age that reads as clear.
+- Nightshift selects across the whole store, so one healthy recurrence
+  family can hide a missing one. Selection assumes comparable writer and
+  evaluator clocks. A fast writer can delay visibility of a real close.
+  A slow writer can make a later close appear eligible too early. The
+  timestamps alone cannot detect that skew or establish commit order.
 - `nq-no-fresh-acquisition` uses the newest host-posture status object's
   `generated_at`, as specified. The runner republishes about every 4 s even
   when acquisitions refuse, so this detects a stopped runner, not refused
@@ -1232,6 +1234,16 @@ Attention build advertises `nightshift_cycle_support`. The default is false,
 which preserves the recurrence-only contract and predecessor configuration.
 The enrolled filesystem composition opts in through its owning site renderer.
 
+In both modes Attention selects the latest closed `updated_at` at or before
+the pass clock (Unix milliseconds). It compares RFC3339 instants including
+offsets and fractional seconds through nanoseconds. Later closes wait for a
+subsequent pass. Without an eligible close the input is unavailable and
+recurrence is unknown. An older eligible close keeps its actual age.
+For equal instants the greatest `cycle_id` wins. This unique key resolves
+ties independently of support or judgment, with identical recurrence age.
+Malformed timestamps and fractions longer than nine digits make the input
+unavailable because the reader cannot reliably order those rows.
+
 Opt-in reads exactly the newest selected closed cycle, checks the retained
 row/snapshot identities, intrinsic qualified-support shape, and the
 cycle/observation/support/posture/attention joins. Unsupported, Unknown,
@@ -1241,16 +1253,17 @@ Expired, Contradictory or Blind support, or native `support_not_current` /
 back for an older Current record. A fresh closed cycle still clears the separate
 recurrence condition. A `condition_present` attention finding is not input
 unavailability. A missing store or closed cycle in opted-in mode is unavailable.
-Missing or inconsistent selected records are `unavailable` / `unreadable`; a selected closed timestamp after the evaluator's observation
-clock is refused. The existing input-unavailable condition keeps its lineage and persistence and recovery rules.
+Missing or inconsistent selected records are `unavailable` / `unreadable`.
+The existing input-unavailable condition keeps its lineage and persistence and recovery rules.
 
 This is a historical support-loss observation. Stored Current is historical;
 this reader does not query a present authority, renew receiver custody, translate
 receiver ticks to wall time, or create a `fresh_until`. It checks the native
 currentness equation over retained support and completeness/coverage/recurrence
 axes, without reevaluating NQ diagnostics, posture policy or action authority.
-The selected JSON read is capped at 16 MiB. The existing latest-cycle query can
-scan and sort; this change makes no bounded-query-cost claim and adds no index.
+The selected JSON read is capped at 16 MiB. Selection scans the IDs and
+timestamps of all closed rows and retains one candidate. Text order can
+misorder instants even in UTC when fractional widths differ.
 
 An enrolled local Pulse filesystem installation can additionally set
 `require_local_filesystem_boot = true`. This option requires

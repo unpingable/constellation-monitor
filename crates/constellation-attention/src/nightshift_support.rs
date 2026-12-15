@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::util::{read_bounded, rfc3339_seconds};
+use crate::util::read_bounded;
 
 /// The existing Pulse Linux boot-clock identity, not a present-support query.
 pub(crate) fn local_filesystem_clock_id() -> Result<String, String> {
@@ -217,8 +217,7 @@ pub(crate) struct HistoricalSupport {
 pub(crate) fn read_selected(
     path: &Path,
     cycle_id: &str,
-    closed_at: i64,
-    now: i64,
+    selected_updated_at: &str,
 ) -> Result<HistoricalSupport, String> {
     let connection = Connection::open_with_flags(
         path,
@@ -247,8 +246,8 @@ pub(crate) fn read_selected(
         || field(&cycle, "updated_at")? != updated_at
         || cycle["version"].as_i64() != Some(version)
         || version <= 0
-        || rfc3339_seconds(&updated_at)? != closed_at
-        || closed_at > now
+        // Bind the second read to the exact timestamp admitted at selection.
+        || updated_at != selected_updated_at
     {
         return Err("selected cycle row/snapshot/time identity is inconsistent".into());
     }

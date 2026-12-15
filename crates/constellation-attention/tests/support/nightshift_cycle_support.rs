@@ -328,6 +328,134 @@ fn nightshift_input(report: &Value) -> &Value {
         .unwrap()
 }
 
+fn closed_at(name: &str, timestamp: &str) -> Value {
+    let mut value = cycle(name);
+    value["updated_at"] = json!(timestamp);
+    seal(&mut value, "state_digest");
+    value
+}
+
+fn recurrence(report: &Value) -> &Value {
+    report["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["rule"] == "nightshift-recurrence-missing")
+        .unwrap()
+}
+
+fn evaluate_fractional(harness: &Harness, now: &str) -> Value {
+    let config = harness.config_path();
+    let output = harness.command(&[
+        "evaluate",
+        "--config",
+        config.to_str().unwrap(),
+        "--now",
+        now,
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    harness.report()
+}
+
+#[test]
+fn cycle_closing_during_pass_respects_millisecond_clock_without_rounding_close() {
+    let mut harness = Harness::new();
+    configure(&mut harness, Some(true));
+    let past = closed_at("current", "2026-07-27T20:00:30.499999999Z");
+    let future = closed_at("condition-present", "2026-07-27T20:00:30.500000001Z");
+    insert(&harness, &past);
+    insert(&harness, &future);
+
+    let report = evaluate_fractional(&harness, "2026-07-27T20:00:30.500Z");
+    assert_eq!(
+        nightshift_input(&report)["identity"]["cycle_id"],
+        past["cycle_id"]
+    );
+    assert_eq!(recurrence(&report)["observation"], "clear");
+}
+
+#[test]
+fn cycle_closing_during_pass_orders_fractional_past_after_whole_second() {
+    let mut harness = Harness::new();
+    configure(&mut harness, Some(true));
+    insert(&harness, &cycle("condition-present"));
+    let newest = closed_at("current", "2026-07-27T20:00:30.500Z");
+    insert(&harness, &newest);
+    for now in ["2026-07-27T20:00:30.500Z", "2026-07-27T20:00:30.501Z"] {
+        let report = evaluate_fractional(&harness, now);
+        assert_eq!(
+            nightshift_input(&report)["identity"]["cycle_id"],
+            newest["cycle_id"]
+        );
+    }
+}
+
+#[test]
+fn cycle_closing_during_pass_finds_latest_instant_beyond_lexical_top_sixteen() {
+    let mut harness = Harness::new();
+    configure(&mut harness, Some(false));
+    for i in 0..17 {
+        let mut older = closed_at("current", "2026-07-27T21:00:29+01:00");
+        older["cycle_id"] = json!(format!("cycle:older-{i}"));
+        older["slot"]["slot_id"] = json!(format!("slot:older-{i}"));
+        insert(&harness, &older);
+    }
+    let newest = closed_at("condition-present", "2026-07-27T15:00:30-05:00");
+    insert(&harness, &newest);
+    let report = harness.evaluate(AT);
+    assert_eq!(
+        nightshift_input(&report)["identity"]["cycle_id"],
+        newest["cycle_id"]
+    );
+    assert_eq!(report["exit_code"], 0);
+}
+
+#[test]
+fn cycle_closing_during_pass_breaks_equal_instant_ties_by_greatest_id() {
+    let greatest = closed_at("current", "2026-07-27T20:00:30Z");
+    let other = closed_at("condition-present", "2026-07-27T21:00:30+01:00");
+    for order in [[&greatest, &other], [&other, &greatest]] {
+        let mut harness = Harness::new();
+        configure(&mut harness, Some(true));
+        for value in order {
+            insert(&harness, value);
+        }
+        let report = harness.evaluate(AT);
+        assert_eq!(
+            nightshift_input(&report)["identity"]["cycle_id"],
+            greatest["cycle_id"]
+        );
+        assert_eq!(report["exit_code"], 0);
+    }
+}
+
+#[test]
+fn cycle_closing_during_pass_refuses_unorderable_timestamp() {
+    for stamp in ["invalid", "2026-07-27T20:00:30.0000000001Z"] {
+        let mut harness = Harness::new();
+        configure(&mut harness, Some(true));
+        insert(&harness, &cycle("current"));
+        insert(&harness, &closed_at("condition-present", stamp));
+        let report = harness.evaluate(AT);
+        let input = nightshift_input(&report);
+        assert_eq!(input["status"], "unavailable", "{input}");
+        assert!(input["error"].as_str().unwrap().contains("RFC3339"));
+        assert_eq!(report["exit_code"], 3);
+    }
+}
+
+#[test]
+fn cycle_closing_during_pass_stale_by_one_nanosecond_is_present() {
+    let mut harness = Harness::new();
+    configure(&mut harness, Some(true));
+    insert(
+        &harness,
+        &closed_at("current", "2026-07-27T20:00:30.499999999Z"),
+    );
+    let report = evaluate_fractional(&harness, "2026-07-27T20:30:30.500Z");
+    assert_eq!(recurrence(&report)["observation"], "present");
+}
+
 #[test]
 fn cycle_closing_during_pass_uses_previous_current_cycle() {
     let mut harness = Harness::new();
@@ -366,6 +494,7 @@ fn cycle_closing_during_pass_leaves_only_future_cycle_unavailable() {
         assert_eq!(input["status"], "unavailable", "{input}");
         assert!(input["identity"].is_null(), "{input}");
         assert_eq!(causes(input), [cause]);
+        assert_eq!(recurrence(&report)["observation"], "unknown");
         assert_eq!(report["exit_code"], 3);
     }
 }
@@ -377,18 +506,11 @@ fn cycle_closing_during_pass_does_not_hide_stale_recurrence() {
     let previous = cycle("current");
     insert(&harness, &previous);
     let now = AT + 1800;
-    let mut later = cycle("condition-present");
-    later["updated_at"] = json!(rfc3339(now + 1));
-    seal(&mut later, "state_digest");
+    let later = closed_at("condition-present", "2026-07-27T20:30:30.500Z");
     insert(&harness, &later);
 
     let report = harness.evaluate(now);
-    let recurrence = report["conditions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["rule"] == "nightshift-recurrence-missing")
-        .unwrap();
+    let recurrence = recurrence(&report);
     assert_eq!(recurrence["observation"], "present", "{recurrence}");
     let input = nightshift_input(&report);
     assert_eq!(input["identity"]["cycle_id"], previous["cycle_id"]);
@@ -398,7 +520,7 @@ fn cycle_closing_during_pass_does_not_hide_stale_recurrence() {
 fn cycle_closing_during_pass_does_not_fall_back_from_row_snapshot_mismatch() {
     let mut harness = Harness::new();
     configure(&mut harness, Some(true));
-    insert(&harness, &cycle("current"));
+    insert(&harness, &closed_at("current", &rfc3339(AT - 1)));
     let newest = cycle("condition-present");
     insert(&harness, &newest);
     rusqlite::Connection::open(harness.path("nightshift.sqlite"))
