@@ -342,6 +342,25 @@ fn retry_without_an_answer_never_inherits_the_failed_record_id() {
 }
 
 #[test]
+fn failed_or_refused_without_an_id_stays_visible_without_resubmission() {
+    for outcome in ["failed", "refused"] {
+        let harness = failing_routes(outcome);
+        harness.fake("omit_id", "");
+        let first = pass(&harness, 0);
+        assert_eq!(intents(&first).len(), 2);
+        for attempt in first["intents"].as_array().unwrap() {
+            assert_eq!(attempt["outcome"], outcome);
+            assert!(attempt.get("notification_id").is_none());
+            assert!(Path::new(attempt["intent_file"].as_str().unwrap()).is_file());
+        }
+        let report = pass(&harness, 3600);
+        assert!(intents(&report).is_empty());
+        assert_eq!(harness.calls().len(), 2);
+        assert_eq!(report["delivery_failures"].as_array().unwrap().len(), 2);
+    }
+}
+
+#[test]
 fn v8_failed_routes_resume_at_the_cap_across_restarts() {
     let harness = failing_routes("failed");
     pass(&harness, 0);

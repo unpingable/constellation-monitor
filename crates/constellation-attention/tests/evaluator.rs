@@ -1422,6 +1422,11 @@ fn command_error_trigger_is_retried_on_the_next_pass() {
     set(&harness, "root", ProjectedStateV1::Unknown, T0 + 720);
     let report = harness.evaluate(T0 + 720);
     assert_eq!(report["intents"][0]["operation"], "submit_again");
+    let page = &report["intents"][1];
+    assert_eq!(page["route_role"], "page");
+    assert_eq!(page["operation"], "submit_again");
+    assert!(page.get("retry_of").is_none());
+    assert_eq!(page["notification_id"], "n2");
     let calls = harness.calls();
     assert_eq!(
         calls,

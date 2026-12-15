@@ -50,9 +50,10 @@ regenerate with `UPDATE_GOLDEN=1 cargo test -p constellation-attention`.
 ## Delivery and short outages in registry v9
 
 For each condition transition and route, Attention backs off after a definite
-failure or network-enabled refusal. It keeps the retry count and original
-attempt time across passes. The minimum pauses in seconds are 120, 240, 480,
-960 and 1,920, plus up to 25% deterministic jitter from the event and route.
+failure or network-enabled refusal with an NQ record ID. It keeps the retry
+count and original attempt time across passes. The minimum pauses are 120,
+240, 480, 960 and 1,920 seconds, plus up to 25% deterministic jitter from
+the event and route.
 Later pauses range from 3,240 to 3,600 seconds. The next evaluation after
 the deadline can send. The first five gaps total at least 3,720 seconds, so
 **at most five records in any rolling hour** can result from one continuing
@@ -71,6 +72,11 @@ to recover that event through NQ. If the local page file is missing, it
 uses NQ's guarded resubmit with the saved source and planned event ID.
 NQ refuses a superseded source. If this happens after custody and the
 file is unavailable, reconcile the planned event in NQ.
+
+If NQ reports a failure or network-enabled refusal without a record ID,
+Attention keeps it unresolved without creating a new event. A command
+error before custody can retry the same file. The report calls this
+`submit_again` and reserves `resubmit` for a page with a source record ID.
 
 An explicit pending or unknown outcome,
 including a timeout with no record ID, never starts another dispatch.
