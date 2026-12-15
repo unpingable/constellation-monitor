@@ -46,6 +46,23 @@ binaries embed the Cargo home path, so packages built outside this recipe
 reproduce its stamps but not its bytes. Keep the pinned NQ Git checkout
 intact for its workspace-level protocol fixtures and profile source digest.
 
+### Pairing with nq-ng
+
+Build nq-ng first. For both `build-jammy-deb.sh` and `build-deb.sh`, export
+`NQ_BUILD_RECORD` pointing to that package's `BUILD-RECORD.json` and
+`NQ_REPO` pointing to a local NQ repository containing the recorded source
+commit and the qualified revision in `check-nq-pair.py`. The package depends
+on exactly the recorded Debian version. If supplied, `NQ_DEB_VERSION` must
+agree with it.
+
+The builder compares the profile and protocol trees, native filesystem
+helper, fixtures, manifests, lockfile and toolchain at those commits. It
+also checks for the qualified host descriptor and semantic ID in the staged
+load helper and the evaluator digest in the filesystem helper. Keep the NQ
+build record with the selected package and verify its checksum at deployment.
+This check assumes trusted build inputs. Re-enroll the diagnostic basis and
+acquire fresh evidence for the selected pair.
+
 The qualification recipe runs a positive build identity check with all eight
 release declarations supplied. It builds the negative control with those eight
 inputs unset in a fresh `unstamped-target` directory. That control requires

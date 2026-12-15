@@ -22,6 +22,7 @@
 # run with --network=none. The builder image is
 # constellation-packager:1.94.0-v1 (Ubuntu 22.04, Rust 1.94.0).
 #
+# Required: NQ_REPO and NQ_BUILD_RECORD from the paired nq-ng build.
 # Environment: CONTAINER_ENGINE (podman), BUILD_IMAGE, BUILD_MEMORY (8g),
 # BUILD_JOBS (8).
 set -euo pipefail
@@ -37,6 +38,9 @@ memory=${BUILD_MEMORY:-8g}
 jobs=${BUILD_JOBS:-8}
 repo=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")/.." rev-parse --show-toplevel)
 commit=$(git -C "$repo" rev-parse --verify "${commit_arg}^{commit}")
+nq_version=$(git -C "$repo" show "$commit:packaging/check-nq-pair.py" | python3 - amd64)
+nq_git=$(git -C "$NQ_REPO" rev-parse --path-format=absolute --git-common-dir)
+nq_record=$(realpath "$NQ_BUILD_RECORD")
 mkdir -p -- "$work"; work=$(cd -- "$work" && pwd -P)
 src=$work/src-$commit out=$work/out/$version
 rm -rf -- "$src" "$out"; mkdir -p -- "$src" "$out" "$src/.cargo-home"
@@ -56,6 +60,8 @@ run() {
 # Per-crate vendoring loses those inputs.
 run host "$image" cargo fetch --locked
 run none -e MONITOR_SOURCE_COMMIT="$commit" -e MONITOR_BUILD_IDENTITY="$build_id" -e SOURCE_DATE_EPOCH="$epoch" \
+    -v "$nq_git:/nq.git:ro" -v "$nq_record:/nq-build.json:ro" \
+    -e NQ_REPO=/nq.git -e NQ_BUILD_RECORD=/nq-build.json -e NQ_DEB_VERSION="$nq_version" \
     -e CONSTELLATION_HOST_POSTURE_SOURCE_REPOSITORY=constellation-monitor \
     -e CONSTELLATION_HOST_POSTURE_SOURCE_COMMIT="$commit" \
     -e CONSTELLATION_HOST_POSTURE_SOURCE_TREE_DIGEST="sha256:$tree" \

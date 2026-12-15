@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Assemble constellation-host-posture_VERSION_ARCH.deb from release binaries.
 # Usage: packaging/build-deb.sh VERSION ARCH BIN_DIR OUT_DIR
+# Required: NQ_REPO and NQ_BUILD_RECORD for the paired nq-ng build.
 # Optional: QUAL_INPUT_DIR=<qualification output for the frozen BIN_DIR>
 #   recorded from the check commands actually run against BIN_DIR's source;
 #   installed under /usr/lib/constellation-host-posture/qualification-input/.
@@ -36,7 +37,8 @@ if [[ -n "${QUAL_INPUT_DIR:-}" ]]; then
   chmod -R u=rwX,go=rX "$d/usr/lib/constellation-host-posture/qualification-input/production-input"
   [[ -d "$QUAL_INPUT_DIR/run" ]] && cp -r "$QUAL_INPUT_DIR/run" "$d/usr/lib/constellation-host-posture/qualification-input/run" && chmod -R u=rwX,go=rX "$d/usr/lib/constellation-host-posture/qualification-input/run"
 fi
-sed -e "s/@VERSION@/$version/g" -e "s/@ARCH@/$arch/g" "$root/packaging/debian/control.in" > "$d/DEBIAN/control"
+nq_version=$(python3 "$root/packaging/check-nq-pair.py" "$arch" "$d/usr/bin")
+sed -e "s/@NQ_DEB_VERSION@/$nq_version/g" -e "s/@VERSION@/$version/g" -e "s/@ARCH@/$arch/g" "$root/packaging/debian/control.in" > "$d/DEBIAN/control"
 for s in postinst prerm postrm; do install -m 0755 "$root/packaging/debian/$s" "$d/DEBIAN/$s"; done
 if [[ -n "${QUAL_INPUT_DIR:-}" ]]; then
   python3 "$root/packaging/frozen-helper-cohort.py" check "$QUAL_INPUT_DIR/frozen-cohort.json" "$bin_dir"

@@ -17,6 +17,10 @@ SPEC = importlib.util.spec_from_file_location(
 identity = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(identity)
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
+NQ_VERSION = "1.2.3+paired.1"
+LOAD_PROFILE = ("sha256:c8c10fed1cc5598d953b4defbc98e8c106fc59e035c249d43681698a5c7b4ff9 "
+                "sha256:7ea3a5dd5194f12258e407fdbf922436d8fa316bb04be9ce86a8c51881855973")
+FS_EVALUATOR = "sha256:0e2c05b729d2436d98280dd22342181d3821060be6470e173df7fb851e21783c"
 
 
 class PackageIdentityTests(unittest.TestCase):
@@ -24,7 +28,21 @@ class PackageIdentityTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        # Stand in for an NQ repository with one matching source commit.
+        tools = self.root / "tools"
+        tools.mkdir()
+        git = tools / "git"
+        git.write_text(f'#!/bin/sh\ntest "$4" = diff && test "$7" = "{COMMIT}^{{commit}}"\n')
+        git.chmod(0o755)
+        record = self.root / "BUILD-RECORD.json"
+        record.write_text(json.dumps({
+            "schema": "nq.package_build_record.v1", "source_commit": COMMIT,
+            "package_version": NQ_VERSION, "package": f"nq-ng_{NQ_VERSION}_amd64.deb",
+        }))
         env = patch.dict(os.environ, {"MONITOR_SOURCE_COMMIT": COMMIT,
+                                     "PATH": str(tools) + os.pathsep + os.environ["PATH"],
+                                     "NQ_REPO": str(self.root), "NQ_BUILD_RECORD": str(record),
+                                     "NQ_DEB_VERSION": NQ_VERSION,
                                      "MONITOR_BUILD_IDENTITY": "jammy-001",
                                      "CONSTELLATION_HOST_POSTURE_SOURCE_TREE_DIGEST": "sha256:"+"a"*64,
                                      "CONSTELLATION_HOST_POSTURE_CARGO_LOCK_DIGEST": "sha256:"+"b"*64,
@@ -59,6 +77,10 @@ class PackageIdentityTests(unittest.TestCase):
     def write_fixture(self, name, mutate=False):
         # Each executable is a local fixture; it reads no state or enrollment.
         program = "#!/usr/bin/env python3\nimport sys\n"
+        if name == "pulse-nq-load-support":
+            program += "# " + LOAD_PROFILE + "\n"
+        if name == "pulse-nq-filesystem-support":
+            program += "# " + FS_EVALUATOR + "\n"
         program += "assert sys.argv[1:] == ['--build-info']\n"
         program += "from pathlib import Path\nimport json\ninfo=json.loads(" + repr(json.dumps(self.info[name])) + ")\n"
         program += "name=Path(sys.argv[0]).name\nif name in " + repr(identity.ALIASES) + ": info['component']=name\nprint(json.dumps(info))\n"
@@ -145,6 +167,8 @@ class PackageIdentityTests(unittest.TestCase):
         stem = output_dir / "constellation-host-posture_0.1.0+test.1_amd64"
         receipt = json.loads(Path(str(stem) + ".build-identity.json").read_text())
         package = Path(str(stem) + ".deb")
+        depends = subprocess.check_output(["dpkg-deb", "-f", package, "Depends"], text=True)
+        self.assertIn(f"nq-ng (= {NQ_VERSION})", depends.strip().split(", "))
         tar = subprocess.run(["dpkg-deb", "--fsys-tarfile", str(package)],
                              capture_output=True, check=True).stdout
         with tarfile.open(fileobj=io.BytesIO(tar)) as payload:
@@ -156,6 +180,23 @@ class PackageIdentityTests(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(executable).hexdigest(), item["sha256"])
         expected = hashlib.sha256(package.read_bytes()).hexdigest()
         self.assertEqual(Path(str(package) + ".sha256").read_text().split()[0], expected)
+
+    def test_package_refuses_unpaired_nq_or_staged_pulse(self):
+        output = self.root / "refused"
+        builder = Path(__file__).with_name("build-deb.sh")
+        record = Path(os.environ["NQ_BUILD_RECORD"])
+        for path, original in [(record, COMMIT), (record, NQ_VERSION),
+                               (self.root / "pulse-nq-load-support", LOAD_PROFILE),
+                               (self.root / "pulse-nq-filesystem-support", FS_EVALUATOR)]:
+            with self.subTest(path=path, original=original):
+                content = path.read_text()
+                path.write_text(content.replace(original, "f" * 40))
+                result = subprocess.run(["bash", builder, "0.1.0", "amd64", self.root, output],
+                                        capture_output=True, text=True)
+                path.write_text(content)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("NQ pairing refused", result.stderr)
+                self.assertFalse(list(output.glob("*.deb")))
 
     def test_package_assembly_refuses_an_unknown_build_without_emitting_a_package(self):
         output_dir = self.root / "refused-output"
