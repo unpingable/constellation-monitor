@@ -38,6 +38,22 @@ can show no pending attempt without a state file. The first pass initializes
 state under the lock even for idle work. Earlier stores with pass history
 but no state file remain unknown. Preserve their journal and reconcile
 custody before interpreting the absence of an active episode.
+
+With the packaged state directory, each pass holding the lock atomically
+publishes the settlement observation to
+`/var/lib/constellation-remediation/consumer.status.json` (0644). It also
+publishes the dispatch fence before calling AG and updates the attempt ID
+when recorded. The site CLI and page can read this file while the consumer
+directory stays 0700. Only the site, concern ID, clock, lifetime, judgment
+and attempt facts are public. Keep the parent root-owned and readable by
+the renderer. Publication errors go to stderr and never direct recovery.
+The observation expires 120 seconds after `observed_at`.
+
+Custom state directories require `publish_attempt_status = true` under
+`[consumer]` to publish a sibling named `<directory>.status.json`. The
+installed site expects the packaged path. The read-only status command
+does not refresh the publication.
+
 `--check-config` reports the journal byte and generation bounds and the
 sealed segment count without creating or locking state.
 

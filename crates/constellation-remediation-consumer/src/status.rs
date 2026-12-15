@@ -196,7 +196,7 @@ fn inputs_ok(last: &Result<LastPass, String>, generated: &str) -> Observed {
 /// A dispatched attempt is unsettled until the consumer holds Docket's exact
 /// settlement for it. A pass that judged `indeterminate` is still a judged
 /// pass, so `pass-succeeding` cannot carry this; operators need it separately.
-fn attempt_settled(dir: &Path, generated: &str) -> Observed {
+fn attempt_settled(dir: &Path, generated: &str, condition: Option<&str>) -> Observed {
     let path = dir.join("state.json");
     let state = match std::fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -232,6 +232,11 @@ fn attempt_settled(dir: &Path, generated: &str) -> Observed {
     let (state, reason, facts) = match state {
         Err(error) => ("UNKNOWN", error, json!({})),
         Ok(state) => match state.and_then(|state| state.active) {
+            Some(episode) if condition.is_some_and(|id| id != episode.condition_id) => (
+                "UNKNOWN",
+                "active episode differs from enrollment".to_owned(),
+                json!({}),
+            ),
             Some(episode) if episode.dispatch_started && episode.settlement.is_none() => (
                 "ABSENT",
                 format!(
@@ -260,6 +265,43 @@ fn attempt_settled(dir: &Path, generated: &str) -> Observed {
         reason,
         observed_at: generated.to_owned(),
         facts,
+    }
+}
+
+const ATTEMPT_SETTLED: &str = "remediation.consumer.attempt-settled";
+
+/// Called under the pass lock. Only the settlement observation leaves the
+/// private directory. A projection fault cannot change dispatch or recovery.
+pub(crate) fn publish_attempt(config: &crate::Config, now_ms: u64) {
+    let dir = &config.consumer.state_dir;
+    if !config
+        .consumer
+        .publish_attempt_status
+        .unwrap_or(dir == Path::new("/var/lib/constellation-remediation/consumer"))
+    {
+        return;
+    }
+    let Some(mut name) = dir.file_name().map(std::ffi::OsStr::to_owned) else {
+        return;
+    };
+    name.push(".status.json");
+    let path = dir.with_file_name(name);
+    let observed = attempt_settled(dir, &stamp(now_ms), Some(&config.condition_id()));
+    // Parser errors may quote private state. Keep diagnostics in --status.
+    let report = json!({
+        "schema": "constellation.remediation-consumer.attempt-status/v1",
+        "site": config.enrollment.site,
+        "id": ATTEMPT_SETTLED,
+        "observation": {
+            "observation_present": true,
+            "local_state": observed.state,
+            "observed_at": observed.observed_at,
+            "valid_for_seconds": PASS_FRESH_SECONDS,
+            "facts": observed.facts,
+        },
+    });
+    if let Err(error) = crate::store::replace_atomic(&path, report.to_string().as_bytes(), true) {
+        eprintln!("cannot publish attempt status: {error}");
     }
 }
 
@@ -329,10 +371,10 @@ pub fn document(dir: &Path, now_ms: u64, version: &str) -> Value {
             inputs_ok(&last, &generated),
         ),
         concern(
-            "remediation.consumer.attempt-settled",
+            ATTEMPT_SETTLED,
             "attempt-settled",
             "No governed attempt the consumer dispatched is still without an exact settlement.",
-            attempt_settled(dir, &generated),
+            attempt_settled(dir, &generated, None),
         ),
     ];
     let last_pass = last.as_ref().ok();

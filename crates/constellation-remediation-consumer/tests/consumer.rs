@@ -1877,3 +1877,82 @@ fn inputs_ok_is_not_applicable_when_the_pass_did_not_read_the_report() {
     assert_eq!(last_pass(&harness)["phase"], "considered");
     assert_eq!(states(&status(&harness))[4], "PRESENT");
 }
+
+fn published(harness: &Harness) -> Value {
+    let path = harness.path("state.status.json");
+    assert!(path.exists(), "no operator settlement report");
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o644);
+    let report: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(report["site"], "reference");
+    assert_eq!(report["id"], "remediation.consumer.attempt-settled");
+    assert_eq!(report["observation"]["valid_for_seconds"], 120);
+    assert!(report["observation"]["observed_at"].is_string());
+    report["observation"].clone()
+}
+
+#[test]
+fn publishes_attempt_through_reconciliation_and_state_fault() {
+    let harness = Harness::new();
+    harness.control("dispatch_outcome", "indeterminate");
+    assert_eq!(harness.result(), "indeterminate");
+    let observation = published(&harness);
+    assert_eq!(observation["local_state"], "ABSENT");
+    assert_eq!(
+        observation["facts"]["attempt"],
+        harness.state()["active"]["attempt"]
+    );
+    assert_eq!(observation["facts"]["phase"], "reconciliation_required");
+    let old = fs::File::open(harness.path("state.status.json")).unwrap();
+    harness.control("dispatch_outcome", "success");
+    assert_eq!(harness.result(), "completed");
+    assert_eq!(published(&harness)["local_state"], "PRESENT");
+    assert_eq!(
+        serde_json::from_reader::<_, Value>(old).unwrap()["observation"],
+        observation
+    );
+    assert_eq!(
+        fs::metadata(harness.path("state")).unwrap().mode() & 0o777,
+        0o700
+    );
+    fs::write(harness.path("state/state.json"), b"bad state").unwrap();
+    run_pass(&harness.config(), &now_ms).unwrap_err();
+    assert_eq!(published(&harness)["local_state"], "UNKNOWN");
+}
+
+#[test]
+fn publishes_attempt_even_if_killed_during_dispatch() {
+    let harness = Harness::new();
+    harness.control("crash_in_dispatch", "");
+    assert!(harness.run().is_none());
+    let obs = published(&harness);
+    assert_eq!(obs["local_state"], "ABSENT");
+    assert_eq!(
+        obs["facts"]["episode"],
+        harness.state()["active"]["episode"]
+    );
+}
+
+#[test]
+fn custom_store_does_not_publish_outside_it_without_opt_in() {
+    let harness = Harness::new();
+    clear(&harness);
+    let path = harness.path("consumer.toml");
+    let config = fs::read_to_string(&path).unwrap();
+    fs::write(path, config.replace("publish_attempt_status = true", "")).unwrap();
+    assert_eq!(harness.result(), "abstained");
+    assert!(!harness.path("state.status.json").exists());
+}
+
+#[test]
+fn publication_does_not_relabel_another_enrollments_attempt() {
+    let harness = Harness::new();
+    harness.control("dispatch_outcome", "indeterminate");
+    assert_eq!(harness.result(), "indeterminate");
+    let mut config = harness.config();
+    config.enrollment.site = "other".into();
+    run_pass(&config, &now_ms).unwrap();
+    let report = fs::read(harness.path("state.status.json")).unwrap();
+    let doc: Value = serde_json::from_slice(&report).unwrap();
+    assert_eq!(doc["observation"]["local_state"], "UNKNOWN");
+    assert!(doc["observation"]["facts"].get("attempt").is_none());
+}

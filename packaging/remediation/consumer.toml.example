@@ -1,6 +1,6 @@
 # /etc/constellation-remediation/consumer.toml (root:root 0644). No secrets.
-# Every path is owner-installed. The consumer writes only consumer.state_dir
-# and the AG campaign directory (it archives a finished campaign beside it);
+# Every path is owner-installed. The consumer writes its state directory,
+# the sibling consumer.status.json and the AG campaign directory and archive.
 # AG, Docket, ag-effectd and the grant resolver write their own state under
 # the same /var/lib/constellation-remediation tree.
 
@@ -11,6 +11,7 @@ instance_id = "svc-attention-canary"      # NQ ops-store watcher of that unit
 machine_id = "REPLACE-32-lowercase-hex"   # /etc/machine-id
 
 [consumer]
+# The packaged path enables operator settlement status by default.
 state_dir = "/var/lib/constellation-remediation/consumer"
 report = "/var/lib/constellation-attention/report.json"
 # Least remediation window left to open an episode. The consumer acts only

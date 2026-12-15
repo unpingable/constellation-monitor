@@ -847,6 +847,10 @@ pub fn stamp(now_ms: u64) -> String {
 
 /// Exclusive temporary file, fsync, rename, directory fsync; mode 0600.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    replace_atomic(path, bytes, false)
+}
+
+pub(crate) fn replace_atomic(path: &Path, bytes: &[u8], public: bool) -> Result<(), String> {
     let parent = path.parent().ok_or("path has no parent")?;
     let name = path
         .file_name()
@@ -860,6 +864,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .mode(0o600)
         .open(&temporary)
         .map_err(|error| format!("{}: {error}", temporary.display()))?;
+    // The service umask is 0077. Change only this open projection inode,
+    // before publication, never the private state or a path after rename.
+    if public {
+        file.set_permissions(fs::Permissions::from_mode(0o644))
+            .map_err(|error| format!("{}: {error}", temporary.display()))?;
+    }
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
         .map_err(|error| format!("{}: {error}", temporary.display()))?;

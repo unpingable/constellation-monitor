@@ -1,6 +1,6 @@
 //! One TOML file of deployment inputs. Every path is owner-installed; the
-//! consumer reads them and never writes outside its state directory and the
-//! AG campaign database directory.
+//! consumer writes its private state, the optional sibling attempt status
+//! and the AG campaign database directory.
 
 use std::path::{Path, PathBuf};
 
@@ -94,6 +94,8 @@ pub struct Enrollment {
 pub struct Consumer {
     /// Private (0700) state directory: lock, state, journal, episode inputs.
     pub state_dir: PathBuf,
+    /// Publish beside the store. Defaults on only for the packaged path.
+    pub publish_attempt_status: Option<bool>,
     /// The evaluator's `report.json`.
     pub report: PathBuf,
     /// Least remediation window that must remain to open an episode.

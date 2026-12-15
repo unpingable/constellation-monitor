@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use crate::config::{Config, Plan};
 use crate::external::{External, Failure};
 use crate::report::{Candidate, Selection, select_with_margin};
+use crate::status::publish_attempt;
 use crate::store::{
     AbstentionWindow, Episode, IdleWindow, LAST_PASS_SCHEMA, LastPass, MAX_JOURNAL_BYTES,
     MAX_SEALED_JOURNALS, OpenError, Reasoning, State, Store, live_journal_bytes, read_last_pass,
@@ -141,6 +142,7 @@ pub fn run_pass_with(
                 now_ms(),
                 &error,
             );
+            publish_attempt(config, now_ms());
             drop(lock);
             return Err(error);
         }
@@ -158,6 +160,7 @@ pub fn run_pass_with(
                 (p.idle_unsummarized.clone(), p.repeat_unsummarized.clone())
             });
             record_store_fault(&store, &pass_id, pending, now_ms(), &error);
+            publish_attempt(config, now_ms());
             return Err(error);
         }
     };
@@ -179,7 +182,9 @@ pub fn run_pass_with(
         quiet_at: None,
         phase: "considered",
     };
-    match pass.run() {
+    let result = pass.run();
+    publish_attempt(config, now_ms());
+    match result {
         Ok((summary, kind)) => {
             let record = pass.last_pass(&summary, kind);
             pass.store.save_last_pass(&record)?;
@@ -926,7 +931,18 @@ impl Pass<'_> {
     }
 
     fn save(&self) -> Result<(), String> {
-        self.store.save(&self.state)
+        self.store.save(&self.state)?;
+        // Publish the dispatch fence before entering AG, then the attempt
+        // identity as soon as known, even if the pass never returns.
+        if self
+            .state
+            .active
+            .as_ref()
+            .is_some_and(|e| e.dispatch_started)
+        {
+            publish_attempt(self.config, self.now());
+        }
+        Ok(())
     }
 
     fn active(&self) -> Result<Episode, String> {

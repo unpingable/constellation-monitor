@@ -235,6 +235,7 @@ instance_id = "{INSTANCE}"
 machine_id = "{MACHINE}"
 
 [consumer]
+publish_attempt_status = true
 state_dir = "{state}"
 report = "{report}"
 poll_attempts = 2
